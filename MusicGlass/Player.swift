@@ -669,9 +669,26 @@ final class PlayerStore: ObservableObject {
         // пропала сеть надолго), приложение и экран блокировки тоже показывают паузу.
         controlObserver = player.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
+            .sink { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, status == .paused, self.isPlaying, !self.fading else { return }
+                    guard let self else { return }
+                    // Значение берём свежее: событие приходит с задержкой, и к этому моменту
+                    // плеер мог уже запуститься (например, при переходе на следующий трек).
+                    let status = self.player.timeControlStatus
+                    if status == .playing {
+                        // Звук реально пошёл (после загрузки или буферизации):
+                        // передаём экрану блокировки точное время, и полоса начинает двигаться.
+                        let t = self.player.currentTime().seconds
+                        if t.isFinite { self.clock.currentTime = t }
+                        self.updateNowPlaying()
+                        return
+                    }
+                    if status == .waitingToPlayAtSpecifiedRate {
+                        // Пока буферизуется, полоса на экране блокировки стоит, а не убегает вперёд.
+                        self.updateNowPlaying()
+                        return
+                    }
+                    guard status == .paused, self.isPlaying, !self.fading else { return }
                     // Конец трека обрабатывается отдельно (следующий трек / повтор).
                     if let item = self.player.currentItem,
                        item.duration.seconds.isFinite,
@@ -722,6 +739,8 @@ final class PlayerStore: ObservableObject {
             updateNowPlaying()
         }
         guard isPlaying, !fading else { return }
+        // Раз в 15 секунд сверяем время на экране блокировки с реальным.
+        if Int(seconds * 2) % 30 == 0 { updateNowPlaying() }
         let d = clock.duration
         guard d > 0 else { return }
         let remaining = d - seconds
@@ -839,6 +858,8 @@ final class PlayerStore: ObservableObject {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
+        // Скорость 1 только когда звук реально идёт: экран блокировки сам двигает полосу от этой точки.
+        let rate = isPlaying && player.timeControlStatus == .playing ? 1.0 : 0.0
         var info: [String: Any]
         if isLive {
             info = [
@@ -846,17 +867,22 @@ final class PlayerStore: ObservableObject {
                 MPMediaItemPropertyArtist: displaySubtitle,
                 MPMediaItemPropertyAlbumTitle: t.title,
                 MPNowPlayingInfoPropertyIsLiveStream: true,
-                MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+                MPNowPlayingInfoPropertyPlaybackRate: rate,
+                MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
             ]
         } else {
             info = [
                 MPMediaItemPropertyTitle: t.title,
                 MPMediaItemPropertyArtist: t.artist,
                 MPMediaItemPropertyAlbumTitle: t.album,
-                MPMediaItemPropertyPlaybackDuration: clock.duration,
                 MPNowPlayingInfoPropertyElapsedPlaybackTime: clock.currentTime,
-                MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+                MPNowPlayingInfoPropertyPlaybackRate: rate,
+                MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
             ]
+            // Длину передаём только когда она известна, иначе экран показывает «0:00 из 0:00».
+            if clock.duration > 0 {
+                info[MPMediaItemPropertyPlaybackDuration] = clock.duration
+            }
         }
         if let art = lockScreenArtwork {
             info[MPMediaItemPropertyArtwork] = art
