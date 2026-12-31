@@ -47,7 +47,7 @@ struct MiniPlayer: View {
             Button {
                 player.togglePlayPause()
             } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: (player.isPlaying || player.isStartingAppleMusic) ? "pause.fill" : "play.fill")
                     .font(.title3)
                     .contentTransition(.symbolEffect(.replace))
                     .frame(width: 36, height: 36)

@@ -23,6 +23,7 @@ struct MusicGlassApp: App {
                 .onAppear { player.attach(library) }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
+                        player.syncAppleMusic()
                         Task { await library.rescan() }
                     }
                 }

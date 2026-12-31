@@ -201,11 +201,11 @@ struct LyricsPanel: View {
         loading = true
         lyrics = nil
         currentLine = nil
-        guard let t = player?.currentTrack, !RadioID.isRadio(t) else {
+        guard let player, !player.usesAppleMusic, let t = player.currentTrack, !RadioID.isRadio(t) else {
             loading = false
             return
         }
-        let local = OnlineID.isOnline(t) ? nil : library.url(for: t)
+        let local = library.url(for: t)
         let l = await LyricsService.lyrics(for: t, localURL: local)
         if Task.isCancelled { return }
         withAnimation(.easeOut(duration: 0.3)) {

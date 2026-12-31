@@ -102,6 +102,16 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var liveTitle: String?
 
     let clock = PlayerClock()
+    private var playbackSource = PlaybackSource.avPlayer
+    var usesAppleMusic: Bool { playbackSource == .appleMusic }
+    private var appleMusicTrack: Track?
+    private var systemPlayer: MPMusicPlayerController?
+    private var musicUpdates: AnyCancellable?
+    private var musicStartTimeout: Task<Void, Never>?
+    private var musicRequestID = UUID()
+    private var preparingMusic = false
+    @Published private(set) var isStartingAppleMusic = false
+    private var remoteTargets: [(MPRemoteCommand, Any)] = []
 
     // Два плеера: пока играет основной, следующий трек заранее загружается во второй.
     // Так переход идёт без паузы или с плавным затуханием.
@@ -131,6 +141,7 @@ final class PlayerStore: ObservableObject {
     private var metadataOutput: AVPlayerItemMetadataOutput?
 
     var currentTrack: Track? {
+        if usesAppleMusic { return appleMusicTrack }
         guard let i = currentIndex, queue.indices.contains(i) else { return nil }
         return queue[i]
     }
@@ -188,6 +199,7 @@ final class PlayerStore: ObservableObject {
 
     func play(_ tracks: [Track], startAt index: Int) {
         guard tracks.indices.contains(index) else { return }
+        selectPlaybackSource(.avPlayer)
         originalQueue = tracks
         if shuffleOn {
             var rest = tracks
@@ -208,6 +220,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func toggleShuffle() {
+        guard !usesAppleMusic else { return }
         shuffleOn.toggle()
         cancelPrepared()
         guard let current = currentTrack else { return }
@@ -224,6 +237,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func cycleRepeat() {
+        guard !usesAppleMusic else { return }
         switch repeatMode {
         case .off: repeatMode = .all
         case .all: repeatMode = .one
@@ -233,6 +247,14 @@ final class PlayerStore: ObservableObject {
 
     func resume() {
         guard currentTrack != nil else { return }
+        if usesAppleMusic {
+            guard !isStartingAppleMusic, let systemPlayer else { return }
+            playbackError = nil
+            waitForAppleMusicStart()
+            systemPlayer.play()
+            syncAppleMusic()
+            return
+        }
         // Прямой эфир после паузы переподключаем: старый буфер устарел.
         if isLive || player.currentItem == nil || player.currentItem?.status == .failed {
             loadCurrent(autoplay: true)
@@ -246,6 +268,12 @@ final class PlayerStore: ObservableObject {
     }
 
     func pause() {
+        if usesAppleMusic {
+            cancelAppleMusicStart()
+            systemPlayer?.pause()
+            isPlaying = false
+            return
+        }
         stopFade()
         player.pause()
         isPlaying = false
@@ -253,10 +281,16 @@ final class PlayerStore: ObservableObject {
     }
 
     func togglePlayPause() {
-        if isPlaying { pause() } else { resume() }
+        if isPlaying || isStartingAppleMusic { pause() } else { resume() }
     }
 
     func next() {
+        if usesAppleMusic {
+            guard !preparingMusic else { return }
+            systemPlayer?.skipToNextItem()
+            syncAppleMusic()
+            return
+        }
         guard let i = currentIndex else { return }
         if i + 1 < queue.count {
             currentIndex = i + 1
@@ -271,7 +305,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func previous() {
-        guard currentIndex != nil else { return }
+        guard currentTrack != nil else { return }
         if isLive || clock.currentTime <= 3 {
             skipBack()
         } else {
@@ -281,6 +315,12 @@ final class PlayerStore: ObservableObject {
 
     /// Всегда на предыдущий трек (для свайпа по мини-плееру).
     func skipBack() {
+        if usesAppleMusic {
+            guard !preparingMusic else { return }
+            systemPlayer?.skipToPreviousItem()
+            syncAppleMusic()
+            return
+        }
         guard let i = currentIndex else { return }
         if i > 0 {
             currentIndex = i - 1
@@ -294,13 +334,178 @@ final class PlayerStore: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        guard !isLive else { return }
+        guard seconds.isFinite, !isLive else { return }
+        if usesAppleMusic {
+            guard let systemPlayer, !preparingMusic, clock.duration > 0 else { return }
+            let position = min(max(0, seconds), clock.duration)
+            systemPlayer.currentPlaybackTime = position
+            clock.currentTime = position
+            return
+        }
         stopFade()
         let t = max(0, seconds)
         player.seek(to: CMTime(seconds: t, preferredTimescale: 600),
                     toleranceBefore: .zero, toleranceAfter: .zero)
         clock.currentTime = t
         updateNowPlaying()
+    }
+
+    // MARK: Apple Music
+
+    func playAppleMusic(_ items: [MPMediaItem], startAt index: Int) {
+        guard let request = AppleMusicQueue(items, startAt: index) else { return }
+        guard MPMediaLibrary.authorizationStatus() == .authorized else {
+            playbackError = "Разрешите Opal доступ к Apple Music в Настройках."
+            return
+        }
+
+        selectPlaybackSource(.appleMusic)
+        guard let systemPlayer else { return }
+
+        waitForAppleMusicStart()
+        let requestID = musicRequestID
+        preparingMusic = true
+        isPlaying = false
+        playbackError = nil
+        systemPlayer.pause()
+
+        showAppleMusicItem(request.startItem)
+        clock.currentTime = 0
+
+        let descriptor = MPMusicPlayerMediaItemQueueDescriptor(
+            itemCollection: MPMediaItemCollection(items: request.items)
+        )
+        descriptor.startItem = request.startItem
+        systemPlayer.setQueue(with: descriptor)
+        systemPlayer.prepareToPlay { [weak self] error in
+            let failed = error != nil
+            Task { @MainActor in
+                guard let self, self.usesAppleMusic, self.musicRequestID == requestID else { return }
+                self.preparingMusic = false
+                if failed {
+                    self.failAppleMusicStart()
+                } else {
+                    self.systemPlayer?.play()
+                    self.syncAppleMusic()
+                }
+            }
+        }
+    }
+
+    private func waitForAppleMusicStart() {
+        cancelAppleMusicStart()
+        let requestID = musicRequestID
+        isStartingAppleMusic = true
+        musicStartTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(25))
+            guard let self, !Task.isCancelled, self.usesAppleMusic,
+                  self.musicRequestID == requestID, !self.isPlaying else { return }
+            self.failAppleMusicStart()
+        }
+    }
+
+    func syncAppleMusic() {
+        guard let systemPlayer, usesAppleMusic, !preparingMusic else { return }
+        if MPMediaLibrary.authorizationStatus() != .authorized {
+            selectPlaybackSource(.avPlayer)
+            return
+        }
+
+        if let item = systemPlayer.nowPlayingItem {
+            showAppleMusicItem(item)
+        }
+
+        let position = systemPlayer.currentPlaybackTime
+        if position.isFinite, position >= 0 {
+            let elapsed = clock.duration > 0 ? min(position, clock.duration) : position
+            if clock.currentTime != elapsed { clock.currentTime = elapsed }
+        }
+        let playing = systemPlayer.playbackState == .playing
+        if isPlaying != playing { isPlaying = playing }
+        if playing && isStartingAppleMusic { cancelAppleMusicStart() }
+    }
+
+    private func showAppleMusicItem(_ item: MPMediaItem) {
+        let track = AppleMusicSong(item).playerTrack
+        if appleMusicTrack != track {
+            appleMusicTrack = track
+            // Publish even if the artwork is unavailable.
+            artwork = item.artwork?.image(at: CGSize(width: 900, height: 900))
+            syncStatus()
+        }
+        let duration = track.duration.isFinite ? max(0, track.duration) : 0
+        if clock.duration != duration { clock.duration = duration }
+    }
+
+    private func cancelAppleMusicStart() {
+        musicRequestID = UUID()
+        preparingMusic = false
+        musicStartTimeout?.cancel()
+        musicStartTimeout = nil
+        if isStartingAppleMusic { isStartingAppleMusic = false }
+    }
+
+    private func failAppleMusicStart() {
+        cancelAppleMusicStart()
+        systemPlayer?.pause()
+        isPlaying = false
+        playbackError = "Не удалось запустить Apple Music. Проверьте подключение и доступность песни, затем попробуйте снова."
+    }
+
+    private func selectPlaybackSource(_ source: PlaybackSource) {
+        guard let previous = playbackSource.switchTo(source) else { return }
+        switch previous {
+        case .avPlayer:
+            stopFade()
+            cancelPrepared()
+            stallTask?.cancel()
+            artworkTask?.cancel()
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            standby.pause()
+            standby.replaceCurrentItem(with: nil)
+            metadataOutput = nil
+            metadataReader.onTitle = nil
+            if sessionActive {
+                try? AVAudioSession.sharedInstance().setActive(false)
+                sessionActive = false
+            }
+            removeRemoteTargets()
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+
+            let music = MPMusicPlayerController.systemMusicPlayer
+            systemPlayer = music
+            let notifications = NotificationCenter.default.publisher(for: .MPMusicPlayerControllerNowPlayingItemDidChange)
+                .merge(with: NotificationCenter.default.publisher(for: .MPMusicPlayerControllerPlaybackStateDidChange))
+                .map { _ in () }
+            let timer = Timer.publish(every: 0.5, on: .main, in: .common)
+                .autoconnect()
+                .map { _ in () }
+            musicUpdates = notifications.merge(with: timer)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated { self?.syncAppleMusic() }
+                }
+            music.beginGeneratingPlaybackNotifications()
+        case .appleMusic:
+            cancelAppleMusicStart()
+            musicUpdates = nil
+            systemPlayer?.endGeneratingPlaybackNotifications()
+            systemPlayer?.stop()
+            systemPlayer = nil
+            appleMusicTrack = nil
+            setupRemoteCommands()
+        }
+        queue = []
+        originalQueue = []
+        currentIndex = nil
+        isPlaying = false
+        isLive = false
+        liveTitle = nil
+        artwork = nil
+        clock.currentTime = 0
+        clock.duration = 0
+        playbackError = nil
     }
 
     // MARK: Очередь
@@ -313,13 +518,14 @@ final class PlayerStore: ObservableObject {
 
     /// Включает трек из очереди по его месту в общем списке.
     func jump(to index: Int) {
-        guard queue.indices.contains(index) else { return }
+        guard !usesAppleMusic, queue.indices.contains(index) else { return }
         currentIndex = index
         loadCurrent(autoplay: true)
     }
 
     /// Перестановка внутри «Далее» (индексы считаются от первого трека после текущего).
     func moveUpcoming(from source: IndexSet, to destination: Int) {
+        guard !usesAppleMusic else { return }
         let base = (currentIndex ?? -1) + 1
         guard base <= queue.count else { return }
         var up = Array(queue[base...])
@@ -330,6 +536,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func removeUpcoming(at offset: Int) {
+        guard !usesAppleMusic else { return }
         let index = (currentIndex ?? -1) + 1 + offset
         guard queue.indices.contains(index), index != currentIndex else { return }
         let removed = queue.remove(at: index)
@@ -340,7 +547,7 @@ final class PlayerStore: ObservableObject {
     /// Ставит треки сразу после текущего.
     func playNext(_ tracks: [Track]) {
         guard !tracks.isEmpty else { return }
-        guard let i = currentIndex, !queue.isEmpty else {
+        guard !usesAppleMusic, let i = currentIndex, !queue.isEmpty else {
             play(tracks, startAt: 0)
             return
         }
@@ -357,7 +564,7 @@ final class PlayerStore: ObservableObject {
     /// Добавляет треки в конец очереди.
     func addToQueue(_ tracks: [Track]) {
         guard !tracks.isEmpty else { return }
-        guard currentIndex != nil, !queue.isEmpty else {
+        guard !usesAppleMusic, currentIndex != nil, !queue.isEmpty else {
             play(tracks, startAt: 0)
             return
         }
@@ -374,25 +581,19 @@ final class PlayerStore: ObservableObject {
             guard let s = RadioCatalog.shared.info(for: track), let u = URL(string: s.streamURL) else { return nil }
             return (u, nil)
         }
-        if OnlineID.isOnline(track) {
-            guard let u = AudiusAPI.streamURL(trackID: OnlineID.audiusID(of: track)) else { return nil }
-            return (u, nil)
-        }
         guard let u = library?.url(for: track) else { return nil }
         return (u, u)
     }
 
     private func failMessage(for track: Track) -> String {
         if RadioID.isRadio(track) { return "Станция недоступна. Выберите другую." }
-        if OnlineID.isOnline(track) {
-            return "Не удалось воспроизвести трек. Проверьте интернет или выберите другой: он мог стать недоступным."
-        }
         return "Не удалось открыть файл."
     }
 
     // MARK: Загрузка трека
 
     private func loadCurrent(autoplay: Bool) {
+        guard !usesAppleMusic else { return }
         stopFade()
         cancelPrepared()
         stallTask?.cancel()
@@ -416,8 +617,11 @@ final class PlayerStore: ObservableObject {
         let item = AVPlayerItem(url: src.url)
         if isRadio {
             let out = AVPlayerItemMetadataOutput(identifiers: nil)
-            metadataReader.onTitle = { [weak self] title in
-                Task { @MainActor in self?.setLiveTitle(title) }
+            metadataReader.onTitle = { [weak self, weak item] title in
+                Task { @MainActor in
+                    guard let self, self.isCurrentAVItem(item) else { return }
+                    self.setLiveTitle(title)
+                }
             }
             out.setDelegate(metadataReader, queue: .main)
             item.add(out)
@@ -446,33 +650,50 @@ final class PlayerStore: ObservableObject {
         let message = failMessage(for: track)
         statusObserver = item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
+            .sink { [weak self, weak item] status in
                 guard status == .failed else { return }
-                Task { @MainActor in self?.handleFailure(message: message) }
+                Task { @MainActor in
+                    guard let self, self.isCurrentAVItem(item) else { return }
+                    self.handleFailure(message: message)
+                }
             }
 
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         endObserver = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.trackEnded() }
+        ) { [weak self, weak item] _ in
+            Task { @MainActor in
+                guard let self, self.isCurrentAVItem(item) else { return }
+                self.trackEnded()
+            }
         }
 
         // Обрыв посередине трека или эфира (сеть пропала).
         if let o = failObserver { NotificationCenter.default.removeObserver(o) }
         failObserver = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.recoverOrFail(message: message) }
+        ) { [weak self, weak item] _ in
+            Task { @MainActor in
+                guard let self, self.isCurrentAVItem(item) else { return }
+                self.recoverOrFail(message: message)
+            }
         }
 
         // Плеер «застрял» в ожидании данных.
         if let o = stallObserver { NotificationCenter.default.removeObserver(o) }
         stallObserver = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.playbackStalledNotification, object: item, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.watchStall(message: message) }
+        ) { [weak self, weak item] _ in
+            Task { @MainActor in
+                guard let self, self.isCurrentAVItem(item) else { return }
+                self.watchStall(message: message)
+            }
         }
+    }
+
+    private func isCurrentAVItem(_ item: AVPlayerItem?) -> Bool {
+        guard let item else { return false }
+        return !usesAppleMusic && player.currentItem === item
     }
 
     /// Один раз пробуем переподключиться с того же места, иначе сообщаем об ошибке.
@@ -517,9 +738,9 @@ final class PlayerStore: ObservableObject {
                     img = nil
                 }
             } else {
-                img = await OnlineArtwork.image(OnlineCatalog.shared.info(for: track)?.artworkLarge)
+                img = nil
             }
-            if !Task.isCancelled, self.currentTrack?.id == track.id {
+            if !Task.isCancelled, !self.usesAppleMusic, self.currentTrack?.id == track.id {
                 self.artwork = img
                 self.updateNowPlaying()
             }
@@ -671,7 +892,7 @@ final class PlayerStore: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    guard let self, !self.usesAppleMusic else { return }
                     // Значение берём свежее: событие приходит с задержкой, и к этому моменту
                     // плеер мог уже запуститься (например, при переходе на следующий трек).
                     let status = self.player.timeControlStatus
@@ -730,7 +951,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func tick(_ seconds: Double) {
-        guard seconds.isFinite else { return }
+        guard !usesAppleMusic, seconds.isFinite else { return }
         clock.currentTime = seconds
         guard !isLive else { return }
         if let d = player.currentItem?.duration.seconds, d.isFinite, d > 0, abs(d - clock.duration) > 1 {
@@ -770,7 +991,7 @@ final class PlayerStore: ObservableObject {
             guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable else { return }
             Task { @MainActor in
-                guard let self, self.isPlaying else { return }
+                guard let self, !self.usesAppleMusic, self.isPlaying else { return }
                 self.pause()
             }
         }
@@ -791,6 +1012,7 @@ final class PlayerStore: ObservableObject {
                 self.sessionActive = false
                 self.configureAudioSession()
                 self.installTimeObserver()
+                guard !self.usesAppleMusic else { return }
                 self.isPlaying = false
                 if self.currentTrack != nil { self.loadCurrent(autoplay: false) }
             }
@@ -805,7 +1027,7 @@ final class PlayerStore: ObservableObject {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             let optRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.usesAppleMusic else { return }
                 if type == .began {
                     self.stopFade()
                     self.player.pause()
@@ -821,32 +1043,60 @@ final class PlayerStore: ObservableObject {
 
     private func setupRemoteCommands() {
         let c = MPRemoteCommandCenter.shared()
-        c.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.resume() }
+        addRemoteTarget(c.playCommand) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.usesAppleMusic else { return }
+                self.resume()
+            }
             return .success
         }
-        c.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.pause() }
+        addRemoteTarget(c.pauseCommand) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.usesAppleMusic else { return }
+                self.pause()
+            }
             return .success
         }
-        c.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.togglePlayPause() }
+        addRemoteTarget(c.togglePlayPauseCommand) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.usesAppleMusic else { return }
+                self.togglePlayPause()
+            }
             return .success
         }
-        c.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.next() }
+        addRemoteTarget(c.nextTrackCommand) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.usesAppleMusic else { return }
+                self.next()
+            }
             return .success
         }
-        c.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.previous() }
+        addRemoteTarget(c.previousTrackCommand) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.usesAppleMusic else { return }
+                self.previous()
+            }
             return .success
         }
-        c.changePlaybackPositionCommand.addTarget { [weak self] event in
+        addRemoteTarget(c.changePlaybackPositionCommand) { [weak self] event in
             guard let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let t = e.positionTime
-            Task { @MainActor in self?.seek(to: t) }
+            Task { @MainActor in
+                guard let self, !self.usesAppleMusic else { return }
+                self.seek(to: t)
+            }
             return .success
         }
+    }
+
+    private func addRemoteTarget(_ command: MPRemoteCommand,
+                                 handler: @escaping (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus) {
+        remoteTargets.append((command, command.addTarget(handler: handler)))
+    }
+
+    private func removeRemoteTargets() {
+        for (command, target) in remoteTargets { command.removeTarget(target) }
+        remoteTargets.removeAll()
     }
 
     nonisolated private static func makeArtwork(_ image: UIImage) -> MPMediaItemArtwork {
@@ -854,6 +1104,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func updateNowPlaying() {
+        guard !usesAppleMusic else { return }
         guard let t = currentTrack else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
