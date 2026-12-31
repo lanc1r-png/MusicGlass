@@ -647,6 +647,7 @@ struct ProfileView: View {
     @ObservedObject private var layout = LibraryLayout.shared
     @ObservedObject private var avatar = AvatarStore.shared
     @AppStorage("profileName") private var name = ""
+    @Environment(\.playerControl) private var playbackSettingsPlayer
     @Environment(\.dismiss) private var dismiss
     @State private var pickerItem: PhotosPickerItem?
     @State private var loadingPhoto = false
@@ -655,6 +656,10 @@ struct ProfileView: View {
     @State private var folderMessage: String?
     @AppStorage(PlaybackSettings.crossfadeKey) private var crossfade: Double = 0
     @AppStorage(PlaybackSettings.replayGainKey) private var replayGain = false
+    @AppStorage(PlaybackSettings.eqEnabledKey) private var eqEnabled = false
+    @AppStorage(PlaybackSettings.eqLowKey) private var eqLow = 0.0
+    @AppStorage(PlaybackSettings.eqMidKey) private var eqMid = 0.0
+    @AppStorage(PlaybackSettings.eqHighKey) private var eqHigh = 0.0
 
     private var filesAppURL: URL? {
         let path = library.musicFolderURL.path
@@ -794,6 +799,24 @@ struct ProfileView: View {
                     Text("Для локальных MP3 и FLAC с поддерживаемыми тегами. Приглушает громкие песни без усиления и изменения файлов; применяется со следующего трека.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                    Toggle(isOn: $eqEnabled) {
+                        Label("Эквалайзер", systemImage: "slider.horizontal.3")
+                    }
+                    if eqEnabled {
+                        VStack(alignment: .leading, spacing: 12) {
+                            eqSlider("Низкие", value: $eqLow)
+                            eqSlider("Средние", value: $eqMid)
+                            eqSlider("Высокие", value: $eqHigh)
+                            Button("Сбросить эквалайзер") {
+                                eqLow = 0
+                                eqMid = 0
+                                eqHigh = 0
+                            }
+                        }
+                        Text("Три полосы, ±6 дБ, авто-запас громкости. Обрабатывает поддерживаемый локальный PCM при воспроизведении; не меняет файлы. Настройки для следующего загруженного трека, не для Apple Music и радио.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 } header: {
                     Text("Воспроизведение")
                 } footer: {
@@ -837,6 +860,9 @@ struct ProfileView: View {
                     Button("Готово") { dismiss() }
                 }
             }
+            .onChange(of: "\(crossfade)|\(replayGain)|\(eqEnabled)|\(eqLow)|\(eqMid)|\(eqHigh)") { _, _ in
+                playbackSettingsPlayer?.invalidatePreparedAudioSettings()
+            }
             .onChange(of: pickerItem) { _, item in
                 guard let item else { return }
                 loadingPhoto = true
@@ -850,4 +876,20 @@ struct ProfileView: View {
             }
         }
     }
+
+    private func eqSlider(_ title: String, value: Binding<Double>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(String(format: "%+.0f дБ", value.wrappedValue))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Slider(value: value, in: -6...6, step: 1)
+                .accessibilityLabel(title)
+                .accessibilityValue(String(format: "%+.0f дБ", value.wrappedValue))
+        }
+    }
+
 }

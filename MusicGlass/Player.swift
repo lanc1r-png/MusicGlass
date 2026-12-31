@@ -54,10 +54,14 @@ extension View {
     func playbackErrorAlert() -> some View { modifier(PlaybackErrorAlert()) }
 }
 
-/// Настройка плавного перехода между треками (0 = выключен, треки идут без паузы).
+/// Local playback settings (zero crossfade means no overlap).
 enum PlaybackSettings {
     static let crossfadeKey = "crossfadeSeconds"
     static let replayGainKey = "localReplayGain"
+    static let eqEnabledKey = "localEQEnabled"
+    static let eqLowKey = "localEQLowDB"
+    static let eqMidKey = "localEQMidDB"
+    static let eqHighKey = "localEQHighDB"
 }
 
 private struct SavedLocalPlayback: Codable {
@@ -738,6 +742,7 @@ final class PlayerStore: ObservableObject {
         }
 
         let item = AVPlayerItem(url: src.url)
+        if src.localURL != nil { LocalAudioEqualizer.install(on: item) }
         if isRadio {
             let out = AVPlayerItemMetadataOutput(identifiers: nil)
             let reader = LiveMetadataReader { [weak self, weak item] title in
@@ -967,6 +972,7 @@ final class PlayerStore: ObservableObject {
         let t = queue[ni]
         guard !RadioID.isRadio(t), let src = source(for: t) else { return }
         let item = AVPlayerItem(url: src.url)
+        if src.localURL != nil { LocalAudioEqualizer.install(on: item) }
         standby.replaceCurrentItem(with: item)
         standby.volume = 0
         standby.pause()
@@ -991,6 +997,10 @@ final class PlayerStore: ObservableObject {
                 }
             }
         if let localURL = src.localURL { loadStandbyGain(for: item, url: localURL) }
+    }
+
+    func invalidatePreparedAudioSettings() {
+        cancelPrepared()
     }
 
     private func cancelPrepared() {

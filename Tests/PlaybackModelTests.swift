@@ -69,6 +69,27 @@ struct PlaybackModelTests {
         let tagged = Data("ID3".utf8) + Data([3, 0, 0, 0, 0, 0, UInt8(frame.count)]) + frame
         precondition(abs(LocalReplayGain.volume(from: tagged) - 0.501187) < 0.001)
         precondition(LocalReplayGain.volume(from: Data(tagged.dropLast())) == 1)
-        print("Playback model tests passed: source, queue, interruptions, position, ReplayGain")
+        let flatEQ = LocalThreeBandEQ(sampleRate: 48_000, lowDB: 0, midDB: 0, highDB: 0)!
+        var flatState = LocalThreeBandEQ.FilterState()
+        precondition(flatEQ.sample(0.7, state: &flatState) == 0.7)
+        precondition(flatEQ.sample(-0.2, state: &flatState) == -0.2)
+        precondition(LocalThreeBandEQ(sampleRate: .nan, lowDB: 0, midDB: 0, highDB: 0) == nil)
+        let bassEQ = LocalThreeBandEQ(sampleRate: 48_000, lowDB: 6, midDB: 0, highDB: -6)!
+        func rms(_ frequency: Double) -> Double {
+            var state = LocalThreeBandEQ.FilterState()
+            var square = 0.0
+            let sampleCount = 24_000
+            for i in 0..<sampleCount {
+                let input = Float(0.8 * sin(2 * Double.pi * frequency * Double(i) / 48_000))
+                let output = bassEQ.sample(input, state: &state)
+                precondition(output.isFinite && abs(output) <= 1)
+                if i >= sampleCount / 2 { square += Double(output * output) }
+            }
+            return sqrt(square / Double(sampleCount / 2))
+        }
+        precondition(rms(60) > rms(10_000) * 1.8, "Actual frequency-dependent shaping, not a master volume")
+        var separateChannel = LocalThreeBandEQ.FilterState()
+        precondition(bassEQ.sample(0, state: &separateChannel) == 0)
+        print("Playback model tests passed: source, queue, interruptions, position, ReplayGain, local PCM EQ")
     }
 }

@@ -252,3 +252,43 @@ enum LocalReplayGain {
         return volume(gain: tags["replaygain_track_gain"], peak: tags["replaygain_track_peak"])
     }
 }
+
+
+/// Three-band, constant-frame-count local EQ. The crossover states are independent per channel.
+/// The conservative headroom normalizes the worst-case sum of filter coefficients, so a
+/// bounded input signal cannot clip when a relative band is boosted.
+struct LocalThreeBandEQ {
+    struct FilterState {
+        var low: Float = 0
+        var midLow: Float = 0
+    }
+
+    let lowAlpha: Float
+    let midAlpha: Float
+    let direct: Float
+    let midComponent: Float
+    let lowComponent: Float
+
+    init?(sampleRate: Double, lowDB: Double, midDB: Double, highDB: Double) {
+        guard sampleRate.isFinite, sampleRate >= 16_000,
+              lowDB.isFinite, midDB.isFinite, highDB.isFinite else { return nil }
+        func gain(_ db: Double) -> Double { pow(10, min(6, max(-6, db)) / 20) }
+        let low = gain(lowDB), mid = gain(midDB), high = gain(highDB)
+        let a = high, b = mid - high, c = low - mid
+        let headroom = max(1, abs(a) + abs(b) + abs(c))
+        lowAlpha = Float(1 - exp(-2 * Double.pi * 250 / sampleRate))
+        midAlpha = Float(1 - exp(-2 * Double.pi * 4000 / sampleRate))
+        direct = Float(a / headroom)
+        midComponent = Float(b / headroom)
+        lowComponent = Float(c / headroom)
+    }
+
+    @inline(__always)
+    func sample(_ input: Float, state: inout FilterState) -> Float {
+        guard input.isFinite else { state = FilterState(); return 0 }
+        state.low += lowAlpha * (input - state.low)
+        state.midLow += midAlpha * (input - state.midLow)
+        let output = direct * input + midComponent * state.midLow + lowComponent * state.low
+        return min(1, max(-1, output))
+    }
+}
