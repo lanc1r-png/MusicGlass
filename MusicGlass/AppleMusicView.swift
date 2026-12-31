@@ -2,7 +2,7 @@ import MediaPlayer
 import SwiftUI
 
 struct AppleMusicView: View {
-    private enum Category: String, CaseIterable {
+    private enum Category: String, CaseIterable, Sendable {
         case songs = "Песни"
         case albums = "Альбомы"
         case artists = "Исполнители"
@@ -14,6 +14,15 @@ struct AppleMusicView: View {
     @StateObject private var library = AppleMusicLibrary()
     @State private var category: Category = .songs
     @State private var query = ""
+    @State private var filteredSongs: [AppleMusicSong] = []
+    @State private var filteredCollections: [AppleMusicCollection] = []
+    @State private var completed: SearchKey?
+    private struct SearchKey: Hashable {
+        let query: String
+        let category: Category
+        let revision: Int
+    }
+    private var searchKey: SearchKey { .init(query: query, category: category, revision: library.revision) }
 
     var body: some View {
         NavigationStack {
@@ -51,9 +60,26 @@ struct AppleMusicView: View {
             .navigationTitle("Apple Music")
             .playbackErrorAlert()
         }
-        .task { library.refresh() }
+        .task { library.refresh(force: false) }
+        .task(id: searchKey) {
+            let key = searchKey
+            let terms = AppleMusicSearch.terms(key.query)
+            guard !terms.isEmpty else { completed = key; return }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            let songs = key.category == .songs ? library.songs : []
+            let collections = selectedCollections
+            let match = await Task.detached(priority: .userInitiated) {
+                (songs.filter { AppleMusicSearch.matches(terms, in: [$0.title, $0.artist, $0.album]) },
+                 collections.filter { AppleMusicSearch.matches(terms, in: [$0.title, $0.subtitle]) })
+            }.value
+            guard !Task.isCancelled, key == searchKey else { return }
+            filteredSongs = match.0
+            filteredCollections = match.1
+            completed = key
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { library.refresh() }
+            if phase == .active { library.refresh(force: false) }
         }
     }
 
@@ -70,12 +96,9 @@ struct AppleMusicView: View {
 
     private var libraryList: some View {
         let terms = AppleMusicSearch.terms(query)
-        let songs = category == .songs ? library.songs.filter {
-            AppleMusicSearch.matches(terms, in: [$0.title, $0.artist, $0.album])
-        } : []
-        let collections = selectedCollections.filter {
-            AppleMusicSearch.matches(terms, in: [$0.title, $0.subtitle])
-        }
+        let ready = terms.isEmpty || completed == searchKey
+        let songs = category == .songs ? (terms.isEmpty ? library.songs : (ready ? filteredSongs : [])) : []
+        let collections = terms.isEmpty ? selectedCollections : (ready ? filteredCollections : [])
 
         return List {
             Picker("Раздел медиатеки", selection: $category) {
@@ -87,7 +110,10 @@ struct AppleMusicView: View {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
 
-            if category == .songs, !songs.isEmpty {
+            if !ready {
+                ProgressView("Поиск…")
+                    .listRowSeparator(.hidden)
+            } else if category == .songs, !songs.isEmpty {
                 AppleMusicSongRows(songs: songs)
             } else if !collections.isEmpty {
                 ForEach(collections) { collection in
@@ -150,14 +176,32 @@ private struct AppleMusicSongRows: View {
     }
 }
 
+private final class AppleMusicArtworkCache: @unchecked Sendable {
+    static let shared = AppleMusicArtworkCache()
+    private let cache: NSCache<MPMediaItemArtwork, UIImage> = {
+        let c = NSCache<MPMediaItemArtwork, UIImage>()
+        c.countLimit = 200
+        c.totalCostLimit = 16 * 1024 * 1024
+        return c
+    }()
+    func image(_ art: MPMediaItemArtwork) -> UIImage? {
+        if let hit = cache.object(forKey: art) { return hit }
+        guard let value = art.image(at: CGSize(width: 132, height: 132)) else { return nil }
+        let cost = Int(value.size.width * value.scale * value.size.height * value.scale * 4)
+        cache.setObject(value, forKey: art, cost: cost)
+        return value
+    }
+}
+
 private struct AppleMusicRow: View {
     let title: String
     let subtitle: String
     let artwork: MPMediaItemArtwork?
+    @State private var thumbnail: UIImage?
 
     var body: some View {
         HStack(spacing: 12) {
-            ArtworkImage(image: artwork?.image(at: CGSize(width: 132, height: 132)), corner: 6)
+            ArtworkImage(image: thumbnail, corner: 6)
                 .frame(width: 44, height: 44)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
@@ -172,5 +216,12 @@ private struct AppleMusicRow: View {
             Spacer(minLength: 0)
         }
         .contentShape(Rectangle())
+        .task(id: artwork.map { ObjectIdentifier($0) }) {
+            thumbnail = nil
+            guard let artwork else { return }
+            let image = await Task.detached(priority: .utility) { AppleMusicArtworkCache.shared.image(artwork) }.value
+            guard !Task.isCancelled else { return }
+            thumbnail = image
+        }
     }
 }

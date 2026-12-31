@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import UIKit
+import ImageIO
 
 // MARK: - Модели
 
@@ -65,6 +66,7 @@ enum LibraryScanner {
                                     errorHandler: { _, _ in failed = true; return false }) else { return nil }
         var entries: [(rel: String, file: URL, identity: String?, modified: Date?, size: Int?)] = []
         for case let url as URL in en {
+            if Task.isCancelled { return nil }
             guard let values = try? url.resourceValues(forKeys: resourceKeys) else {
                 failed = true
                 continue
@@ -114,8 +116,8 @@ enum LibraryScanner {
             let id = old?.id ?? (folderID + "/" + UUID().uuidString)
             used.insert(id)
             if let old, old.relativePath == entry.rel, old.fileIdentity == entry.identity,
-               let modified = entry.modified, let size = entry.size,
-               old.fileModified == modified, old.fileSize == size, old.organizationVersion == 1 {
+               LibraryPerformance.canReuse(previousDate: old.fileModified, previousSize: old.fileSize,
+                                           date: entry.modified, size: entry.size), old.organizationVersion == 1 {
                 out.append(old)
             } else {
                 fresh.append((id, entry.rel, entry.file, entry.identity, entry.modified, entry.size, old))
@@ -132,6 +134,7 @@ enum LibraryScanner {
                                                identity: f.identity, modified: f.modified, size: f.size, old: f.old) }
             }
             while let t = await group.next() {
+                if Task.isCancelled { group.cancelAll(); return [] }
                 result.append(t)
                 if next < fresh.count {
                     let f = fresh[next]
@@ -142,6 +145,7 @@ enum LibraryScanner {
             }
             return result
         }
+        guard !Task.isCancelled else { return nil }
         out.append(contentsOf: read)
         return out
     }
@@ -220,6 +224,7 @@ final class ArtworkLoader: @unchecked Sendable {
     private let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.totalCostLimit = 80 * 1024 * 1024
+        c.countLimit = 400
         return c
     }()
     private let lock = NSLock()
@@ -243,14 +248,14 @@ final class ArtworkLoader: @unchecked Sendable {
         return 1000
     }
 
-    private func memoryKey(_ trackID: String, _ bucket: Int) -> String {
-        let rev = lock.withLock { revisions[trackID] ?? 0 }
-        return "\(trackID)|\(bucket)|\(rev)"
+    private func memoryKey(_ track: Track, _ bucket: Int) -> String {
+        let rev = lock.withLock { revisions[track.id] ?? 0 }
+        return "\(track.id)|\(bucket)|\(rev)|\(track.fileModified?.timeIntervalSince1970.bitPattern ?? 0)|\(track.fileSize ?? -1)"
     }
 
     /// Мгновенная проверка памяти без обращения к диску (чтобы обложка не мигала заглушкой).
     func cached(for track: Track, maxSize: CGFloat) -> UIImage? {
-        cache.object(forKey: memoryKey(track.id, Self.bucket(maxSize)) as NSString)
+        cache.object(forKey: memoryKey(track, Self.bucket(maxSize)) as NSString)
     }
 
     /// Обложка трека изменилась (записаны теги).
@@ -261,22 +266,18 @@ final class ArtworkLoader: @unchecked Sendable {
     /// Удаляет из кэша файлы, которые не обновлялись больше 60 дней (обложки, логотипы радио, тексты, списки станций).
     /// Нужные снова появятся при первом показе.
     func pruneDiskCache(olderThanDays days: Double = 60) {
-        let fm = FileManager.default
-        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let limit = Date().addingTimeInterval(-days * 86400)
-        for name in ["Artwork", "RadioCovers", "Lyrics", "RadioLists"] {
-            let dir = caches.appendingPathComponent(name, isDirectory: true)
-            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
-            for f in files {
-                let date = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-                if date < limit { try? fm.removeItem(at: f) }
-            }
+        for (name, budget) in [("Artwork", CacheDiskBudget.artworkBytes), ("RadioCovers", CacheDiskBudget.radioCoverBytes),
+                               ("Lyrics", 12 * 1024 * 1024), ("RadioLists", CacheDiskBudget.radioListBytes)] {
+            CacheDiskBudget.prune(caches.appendingPathComponent(name, isDirectory: true),
+                                  maxBytes: budget, ageLimit: limit)
         }
     }
 
     func image(for track: Track, url: URL, maxSize: CGFloat) async -> UIImage? {
         let bucket = Self.bucket(maxSize)
-        let mKey = memoryKey(track.id, bucket)
+        let mKey = memoryKey(track, bucket)
         if let hit = cache.object(forKey: mKey as NSString) { return hit }
 
         let (task, isNew) = lock.withLock { () -> (Task<UIImage?, Never>, Bool) in
@@ -292,37 +293,46 @@ final class ArtworkLoader: @unchecked Sendable {
         return result
     }
 
+    /// Decode only the display thumbnail; never decode an enormous embedded image at full resolution.
+    static func thumbnail(_ data: Data, maxPixels: Int) -> UIImage? {
+        guard maxPixels > 0, let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+                kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
+    }
+
     private func load(track: Track, url: URL, bucket: Int, memoryKey: String) async -> UIImage? {
         // Дата изменения файла входит в ключ на диске: после правки тегов обложка обновится сама.
         let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
             .contentModificationDate?.timeIntervalSince1970 ?? 0
         let length = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
         let name = stableFileHash("\(track.id)|\(bucket)|\(modified.bitPattern)|\(length)")
+        let diskEligible = modified != 0 && length >= 0
         let file = diskDir.appendingPathComponent(name + ".jpg")
         let noArt = diskDir.appendingPathComponent(name + ".none")
-        if let data = try? Data(contentsOf: file), let img = UIImage(data: data) {
-            let ready = await img.byPreparingForDisplay() ?? img
+        if diskEligible, let data = try? Data(contentsOf: file), let ready = Self.thumbnail(data, maxPixels: bucket) {
             store(ready, memoryKey)
             return ready
         }
-        if FileManager.default.fileExists(atPath: noArt.path) { return nil }
+        if diskEligible, FileManager.default.fileExists(atPath: noArt.path) { return nil }
 
         let asset = AVURLAsset(url: url)
         // Если теги прочитать не удалось (временный сбой), метку «обложки нет» не ставим.
         guard let items = try? await asset.load(.commonMetadata) else { return nil }
-        guard let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first,
-              let data = try? await item.load(.dataValue),
-              let full = UIImage(data: data) else {
-            FileManager.default.createFile(atPath: noArt.path, contents: Data())
+        guard let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first else {
+            if diskEligible { CacheDiskBudget.write(Data(), to: noArt, maxBytes: CacheDiskBudget.artworkBytes) }
             return nil
         }
-        let longest = max(full.size.width, full.size.height)
-        let scale = min(1, CGFloat(bucket) / max(longest, 1))
-        let target = CGSize(width: full.size.width * scale, height: full.size.height * scale)
-        let thumb = await full.byPreparingThumbnail(ofSize: target) ?? full
+        guard let data = try? await item.load(.dataValue), let thumb = Self.thumbnail(data, maxPixels: bucket) else { return nil }
+        // A provider can change while decoding. Never publish old bytes under a new revision.
+        guard memoryKey == self.memoryKey(track, bucket) else { return nil }
         store(thumb, memoryKey)
-        if let jpg = thumb.jpegData(compressionQuality: 0.85) {
-            try? jpg.write(to: file, options: .atomic)
+        if diskEligible, let jpg = thumb.jpegData(compressionQuality: 0.85) {
+            CacheDiskBudget.write(jpg, to: file, maxBytes: CacheDiskBudget.artworkBytes)
         }
         return thumb
     }
@@ -379,6 +389,12 @@ final class LibraryStore: ObservableObject {
     static let localID = "local"
     private let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     private var scanning = false
+    private var indexLoaded = false
+    private var indexWritable = true
+    private var refreshGate = LibraryPerformance.RefreshGate()
+    private var activationTask: Task<Void, Never>?
+    private var groupTask: Task<Void, Never>?
+    private let indexWriter = DispatchQueue(label: "opal.library.index", qos: .utility)
     private var scanAgain = false
     private var sourcesGeneration = 0
     @Published private(set) var scanWarning: String?
@@ -418,11 +434,17 @@ final class LibraryStore: ObservableObject {
         isScanning = true
         let file = tracksFile
         Task {
-            let saved = await Task.detached(priority: .userInitiated) { () -> [Track] in
+            let loaded = await Task.detached(priority: .userInitiated) { () -> (tracks: [Track], readable: Bool) in
+                guard FileManager.default.fileExists(atPath: file.path) else { return ([], true) }
                 guard let data = try? Data(contentsOf: file),
-                      let t = try? JSONDecoder().decode([Track].self, from: data) else { return [] }
-                return t
+                      let t = try? JSONDecoder().decode([Track].self, from: data),
+                      Set(t.map(\.id)).count == t.count else { return ([], false) }
+                return (t, true)
             }.value
+            self.indexWritable = loaded.readable
+            self.indexLoaded = true
+            let saved = loaded.tracks
+            if !loaded.readable { self.scanWarning = "Сохранённый индекс не прочитан; исходный файл индекса не перезаписывается." }
             if self.tracks.isEmpty, !saved.isEmpty {
                 let allowed = Set(self.externalFolders.map(\.id)).union([Self.localID])
                 self.tracks = saved.filter { allowed.contains($0.folderID) }
@@ -433,7 +455,7 @@ final class LibraryStore: ObservableObject {
 
     func url(for track: Track) -> URL? {
         // Always prefer the current index path after a rename. Reject paths outside the authorized source.
-        let current = byID[track.id] ?? tracks.first(where: { $0.id == track.id }) ?? track
+        let current = byID[track.id] ?? track
         let source = current.folderID == Self.localID ? root : activeRoots[current.folderID]
         guard let source, !current.relativePath.isEmpty else { return nil }
         let base = source.standardizedFileURL.resolvingSymlinksInPath()
@@ -539,9 +561,28 @@ final class LibraryStore: ObservableObject {
 
     // Сканирование
 
+    /// A fast app switch does not rescan all providers. A trailing refresh catches imported files.
+    func refreshOnActivation() {
+        activationTask?.cancel()
+        activationTask = Task { [weak self] in
+            guard let self, self.indexLoaded else { return }
+            let delay = self.refreshGate.delay(now: ProcessInfo.processInfo.systemUptime)
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            guard !Task.isCancelled else { return }
+            await self.rescan()
+        }
+    }
+
+    func suspendActivationRefresh() {
+        activationTask?.cancel()
+        activationTask = nil
+    }
+
     /// Пересканирует папки. Если ничего не изменилось, экраны не перерисовываются.
     func rescan(userInitiated: Bool = false) async {
-        guard !scanning else { scanAgain = true; return }
+        guard indexLoaded else { return }
+        guard !scanning else { if userInitiated { scanAgain = true }; return }
+        refreshGate.mark(now: ProcessInfo.processInfo.systemUptime)
         scanning = true
         let showProgress = userInitiated || tracks.isEmpty
         if showProgress { isScanning = true }
@@ -566,7 +607,9 @@ final class LibraryStore: ObservableObject {
         for (id, folderURL) in roots {
             let old = previous[id] ?? []
             let oldByID = Dictionary(old.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            if let scanned = await LibraryScanner.scan(folderID: id, root: folderURL, existing: old) {
+            if let scanned = await Task.detached(priority: .utility, operation: {
+                await LibraryScanner.scan(folderID: id, root: folderURL, existing: old)
+            }).value {
                 for track in scanned {
                     if let prior = oldByID[track.id],
                        prior.fileModified != track.fileModified || prior.fileSize != track.fileSize {
@@ -584,12 +627,15 @@ final class LibraryStore: ObservableObject {
             found.append(contentsOf: previous[folder.id] ?? [])
         }
         guard generation == sourcesGeneration else { scanAgain = true; return }
-        if folderConfigurationReadable {
+        if folderConfigurationReadable && indexWritable {
             scanWarning = failures.isEmpty ? nil : "Не удалось обновить: " + failures.joined(separator: ", ")
         }
         // Сортировка не на главном потоке.
         let all = await Task.detached(priority: .userInitiated) {
-            found.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            found.sorted {
+                let order = $0.title.localizedStandardCompare($1.title)
+                return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+            }
         }.value
         guard generation == sourcesGeneration else { scanAgain = true; return }
         if all != tracks {
@@ -606,11 +652,14 @@ final class LibraryStore: ObservableObject {
         groupGeneration += 1
         let gen = groupGeneration
         let snapshot = tracks
-        Task {
+        groupTask?.cancel()
+        groupTask = Task {
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled else { return }
             let g = await Task.detached(priority: .userInitiated) {
                 LibraryStore.computeGroups(snapshot)
             }.value
-            guard gen == self.groupGeneration else { return }
+            guard !Task.isCancelled, gen == self.groupGeneration else { return }
             self.albums = g.albums
             self.artists = g.artists
         }
@@ -656,7 +705,11 @@ final class LibraryStore: ObservableObject {
     }
 
     private func saveTracks() {
-        guard folderConfigurationReadable else { return }
-        if let data = try? JSONEncoder().encode(tracks) { try? data.write(to: tracksFile, options: .atomic) }
+        guard folderConfigurationReadable, indexWritable else { return }
+        let snapshot = tracks
+        let file = tracksFile
+        indexWriter.async {
+            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: file, options: .atomic) }
+        }
     }
 }

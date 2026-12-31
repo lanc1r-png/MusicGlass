@@ -39,3 +39,8 @@ Apple Music запускается из Opal. Системный плеер ис
 - `NowPlayingScreen.swift`, `MiniPlayer.swift`: экран «Сейчас играет» и мини-плеер.
 - `AppleMusicLibrary.swift`, `AppleMusicView.swift`: личная медиатека Apple Music.
 - `Radio.swift`, `RadioView.swift`: радио.
+
+
+### Performance and final build
+
+Foreground refreshes use a 30-second gate with one trailing refresh; pull-to-refresh and explicit folder changes still scan immediately. A scan enumerates authorized roots and reads metadata only when the file fingerprint changes or metadata was unavailable; temporarily inaccessible providers keep the last good index. Index writes are serialized off the UI thread, and an unreadable saved index is not overwritten. Apple Music library queries/filtering and radio disk-list reads run off the main thread. Cover thumbnails are generated at display resolution, with memory cost/count limits and periodically trimmed disk caches; originals are untouched. The CI checks 50,000 synthetic file fingerprints and 10,000 synthetic cache entries, plus all previous regression suites, Release build and SHA-256 package integrity. These policy checks do not substitute for performance/energy measurement, iCloud provider behavior, Apple Music account playback, radio playback or audio/DSP validation on a physical iPhone.

@@ -27,6 +27,8 @@ jobs:
           "${RUNNER_TEMP}/radio-tests"
           swiftc MusicGlass/ScrubGeometry.swift Tests/PlayerUsabilityTests.swift -o "${RUNNER_TEMP}/player-usability-tests"
           "${RUNNER_TEMP}/player-usability-tests"
+          swiftc MusicGlass/LibraryPerformance.swift Tests/LibraryPerformanceTests.swift -o "${RUNNER_TEMP}/library-performance-tests"
+          "${RUNNER_TEMP}/library-performance-tests"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
@@ -50,8 +52,13 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/MusicGlass.app Payload/
           zip -r MusicGlass.ipa Payload
           unzip -tq MusicGlass.ipa
-          shasum -a 256 MusicGlass.ipa
+          shasum -a 256 MusicGlass.ipa > MusicGlass.ipa.sha256
+          shasum -a 256 -c MusicGlass.ipa.sha256
+          plutil -extract CFBundleShortVersionString raw build/Build/Products/Release-iphoneos/MusicGlass.app/Info.plist
+          plutil -extract CFBundleVersion raw build/Build/Products/Release-iphoneos/MusicGlass.app/Info.plist
       - uses: actions/upload-artifact@v4
         with:
           name: MusicGlass-ipa
-          path: MusicGlass.ipa
+          path: |
+            MusicGlass.ipa
+            MusicGlass.ipa.sha256

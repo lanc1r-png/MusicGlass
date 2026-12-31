@@ -161,7 +161,7 @@ enum LogoLoader {
         guard let (data, resp) = try? await session.data(from: url) else { return nil }
         if let http = resp as? HTTPURLResponse, http.statusCode != 200 { return nil }
         guard data.count < 3_000_000 else { return nil }
-        return UIImage(data: data)
+        return ArtworkLoader.thumbnail(data, maxPixels: 512)
     }
 }
 
@@ -175,7 +175,7 @@ enum DiskCovers {
     }()
 
     private static func file(_ id: String, _ side: Int, _ tag: String) -> URL {
-        dir.appendingPathComponent("\(id)_\(side)_\(tag).jpg")
+        dir.appendingPathComponent("\(stableFileHash(id))_\(side)_\(tag).jpg")
     }
 
     static func load(id: String, side: Int) -> UIImage? {
@@ -194,41 +194,49 @@ enum DiskCovers {
 
     static func save(_ image: UIImage, id: String, side: Int, hasLogo: Bool) {
         guard let data = image.jpegData(compressionQuality: 0.86) else { return }
-        try? data.write(to: file(id, side, hasLogo ? "L" : "I"), options: .atomic)
+        CacheDiskBudget.write(data, to: file(id, side, hasLogo ? "L" : "I"), maxBytes: CacheDiskBudget.radioCoverBytes)
     }
 }
 
 // MARK: - Обложка станции
 
 enum StationArt {
-    private static let cache = NSCache<NSString, UIImage>()
-    private static let logos = NSCache<NSString, UIImage>()
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>(); c.countLimit = 200; c.totalCostLimit = 24 * 1024 * 1024; return c
+    }()
+    private static let logos: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>(); c.countLimit = 100; c.totalCostLimit = 12 * 1024 * 1024; return c
+    }()
+    private static func cost(_ image: UIImage) -> Int {
+        Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+    }
 
     static func cover(for station: RadioStation, side: CGFloat) async -> UIImage {
-        let key = "\(station.id)|\(Int(side))" as NSString
+        let key = "\(station.id)|\(Int(side))|\(stableFileHash(station.favicon + station.homepage + station.name))" as NSString
+        let diskID = key as String
         if let hit = cache.object(forKey: key) { return hit }
-        if let disk = DiskCovers.load(id: station.id, side: Int(side)) {
-            cache.setObject(disk, forKey: key)
+        if let disk = DiskCovers.load(id: diskID, side: Int(side)) {
+            cache.setObject(disk, forKey: key, cost: cost(disk))
             return disk
         }
         let logo = await logo(for: station)
         let img = compose(logo: logo, name: station.name, side: side)
         // Если карточку уже пролистали и загрузка оборвалась, результат не запоминаем.
         if Task.isCancelled { return img }
-        cache.setObject(img, forKey: key)
-        DiskCovers.save(img, id: station.id, side: Int(side), hasLogo: logo != nil)
+        cache.setObject(img, forKey: key, cost: cost(img))
+        DiskCovers.save(img, id: diskID, side: Int(side), hasLogo: logo != nil)
         return img
     }
 
     /// Ищем логотип: из каталога, затем по сайту станции.
     static func logo(for station: RadioStation) async -> UIImage? {
-        let key = station.id as NSString
+        let key = "\(station.id)|\(stableFileHash(station.favicon + station.homepage))" as NSString
         if let hit = logos.object(forKey: key) { return hit }
         for u in logoCandidates(for: station) {
             if Task.isCancelled { return nil }
             if let img = await LogoLoader.image(from: u),
                min(img.size.width, img.size.height) >= 32 {
-                logos.setObject(img, forKey: key)
+                logos.setObject(img, forKey: key, cost: cost(img))
                 return img
             }
         }
@@ -343,8 +351,11 @@ struct StationCover: View {
 
     var body: some View {
         ArtworkImage(image: image, corner: corner)
-            .task(id: station.id) {
-                image = await StationArt.cover(for: station, side: side)
+            .task(id: "\(station.id)|\(station.favicon)|\(station.homepage)|\(station.name)|\(side)") {
+                image = nil
+                let value = await StationArt.cover(for: station, side: side)
+                guard !Task.isCancelled else { return }
+                image = value
             }
     }
 }
@@ -382,6 +393,7 @@ enum RadioCache {
            let saved = try? JSONDecoder().decode(RadioCacheEntry.self, from: data) {
             entry = saved
             lock.lock()
+            if memory.count >= 100, let oldest = memory.min(by: { $0.value.date < $1.value.date })?.key { memory.removeValue(forKey: oldest) }
             memory[key] = saved
             lock.unlock()
         }
@@ -400,7 +412,7 @@ enum RadioCache {
         memory[key] = e
         lock.unlock()
         if let data = try? JSONEncoder().encode(e) {
-            try? data.write(to: file(for: key), options: .atomic)
+            CacheDiskBudget.write(data, to: file(for: key), maxBytes: CacheDiskBudget.radioListBytes)
         }
     }
 }
@@ -470,8 +482,9 @@ enum RadioAPI {
     }()
     static let pageSize = 60
 
-    static func cached(query: RadioQuery, offset: Int = 0) -> (page: RadioPage, fresh: Bool)? {
-        RadioCache.get(query.cacheKey(offset: offset, limit: pageSize))
+    static func cached(query: RadioQuery, offset: Int = 0) async -> (page: RadioPage, fresh: Bool)? {
+        let key = query.cacheKey(offset: offset, limit: pageSize)
+        return await Task.detached(priority: .utility) { RadioCache.get(key) }.value
     }
 
     static func search(query: RadioQuery, offset: Int = 0) async throws -> RadioPage {

@@ -2,7 +2,7 @@ import Combine
 import MediaPlayer
 import SwiftUI
 
-struct AppleMusicSong {
+struct AppleMusicSong: @unchecked Sendable {
     let item: MPMediaItem
     let title: String
     let artist: String
@@ -21,7 +21,7 @@ struct AppleMusicSong {
     }
 }
 
-struct AppleMusicCollection: Identifiable {
+struct AppleMusicCollection: Identifiable, @unchecked Sendable {
     let id: MPMediaEntityPersistentID
     let title: String
     let subtitle: String
@@ -41,6 +41,11 @@ final class AppleMusicLibrary: ObservableObject {
     @Published private(set) var artists: [AppleMusicCollection] = []
     @Published private(set) var playlists: [AppleMusicCollection] = []
 
+    @Published private(set) var revision = 0
+    private var gate = LibraryPerformance.RefreshGate()
+    private var querying = false
+    private var pendingRefresh = false
+    private var generation = 0
     private var observedLibrary: MPMediaLibrary?
     private var libraryChanges: AnyCancellable?
 
@@ -63,7 +68,7 @@ final class AppleMusicLibrary: ObservableObject {
         }
     }
 
-    func refresh() {
+    func refresh(force: Bool = true) {
         switch MPMediaLibrary.authorizationStatus() {
         case .notDetermined:
             if status != .requesting { clear(.needsPermission) }
@@ -92,17 +97,49 @@ final class AppleMusicLibrary: ObservableObject {
             library.beginGeneratingLibraryChangeNotifications()
         }
 
-        // These are library queries. Keep cloud and protected items in the results.
+        guard force || status != .ready || gate.delay(now: ProcessInfo.processInfo.systemUptime) == 0 else { return }
+        guard !querying else { if force { pendingRefresh = true }; return }
+        querying = true
+        gate.mark(now: ProcessInfo.processInfo.systemUptime)
+        let token = generation
+        Task {
+            let result = await Task.detached(priority: .utility) { Self.queryLibrary() }.value
+            self.querying = false
+            if token == self.generation, MPMediaLibrary.authorizationStatus() == .authorized {
+                if let result {
+                    self.songs = result.songs
+                    self.albums = result.albums
+                    self.artists = result.artists
+                    self.playlists = result.playlists
+                    self.revision &+= 1
+                    self.status = .ready
+                } else if self.status != .ready {
+                    self.status = .failed
+                }
+            }
+            if self.pendingRefresh {
+                self.pendingRefresh = false
+                self.refresh()
+            }
+        }
+    }
+
+    private struct Snapshot: Sendable {
+        let songs: [AppleMusicSong]
+        let albums: [AppleMusicCollection]
+        let artists: [AppleMusicCollection]
+        let playlists: [AppleMusicCollection]
+    }
+
+    // One background query at a time. Return read-only media item references used by the system player.
+    nonisolated private static func queryLibrary() -> Snapshot? {
         guard let songItems = MPMediaQuery.songs().items,
               let albumItems = MPMediaQuery.albums().collections,
               let artistItems = MPMediaQuery.artists().collections,
-              let playlistItems = MPMediaQuery.playlists().collections else {
-            status = .failed
-            return
-        }
+              let playlistItems = MPMediaQuery.playlists().collections else { return nil }
 
-        songs = songItems.map(AppleMusicSong.init)
-        albums = albumItems.map { collection in
+        let songs = songItems.map(AppleMusicSong.init)
+        let albums = albumItems.map { collection in
             let item = collection.representativeItem
             return AppleMusicCollection(
                 id: item?.albumPersistentID ?? collection.persistentID,
@@ -112,7 +149,7 @@ final class AppleMusicLibrary: ObservableObject {
                 songs: collection.items.map(AppleMusicSong.init)
             )
         }
-        artists = artistItems.map { collection in
+        let artists = artistItems.map { collection in
             let item = collection.representativeItem
             return AppleMusicCollection(
                 id: item?.artistPersistentID ?? collection.persistentID,
@@ -122,7 +159,7 @@ final class AppleMusicLibrary: ObservableObject {
                 songs: collection.items.map(AppleMusicSong.init)
             )
         }
-        playlists = playlistItems.compactMap { collection in
+        let playlists: [AppleMusicCollection] = playlistItems.compactMap { collection in
             guard let playlist = collection as? MPMediaPlaylist else { return nil }
             return AppleMusicCollection(
                 id: playlist.persistentID,
@@ -132,10 +169,13 @@ final class AppleMusicLibrary: ObservableObject {
                 songs: playlist.items.map(AppleMusicSong.init)
             )
         }
-        status = .ready
+        return Snapshot(songs: songs, albums: albums, artists: artists, playlists: playlists)
     }
 
     private func clear(_ next: Status) {
+        generation &+= 1
+        pendingRefresh = false
+        revision &+= 1
         libraryChanges = nil
         observedLibrary?.endGeneratingLibraryChangeNotifications()
         observedLibrary = nil

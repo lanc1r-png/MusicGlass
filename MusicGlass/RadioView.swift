@@ -64,11 +64,7 @@ final class RadioListModel: ObservableObject {
         activeQuery = query
         errorText = nil
         failedOffset = nil
-        if let cached = RadioAPI.cached(query: query) {
-            apply(cached.page, offset: 0, authoritative: false)
-            if cached.fresh && !force { isLoading = false; return }
-        }
-        fetch(query: query, offset: 0, debounce: debounce)
+        fetch(query: query, offset: 0, debounce: debounce, loadCached: true, force: force)
     }
 
     func loadMore() {
@@ -81,7 +77,7 @@ final class RadioListModel: ObservableObject {
         fetch(query: query, offset: failedOffset ?? 0)
     }
 
-    private func fetch(query: RadioQuery, offset: Int, debounce: Bool = false) {
+    private func fetch(query: RadioQuery, offset: Int, debounce: Bool = false, loadCached: Bool = false, force: Bool = false) {
         task?.cancel()
         let token = UUID()
         revision = token
@@ -92,6 +88,11 @@ final class RadioListModel: ObservableObject {
             defer { if revision == token { isLoading = false; task = nil } }
             if debounce { try? await Task.sleep(nanoseconds: 400_000_000) }
             guard !Task.isCancelled, revision == token else { return }
+            if loadCached, let cached = await RadioAPI.cached(query: query, offset: offset) {
+                guard !Task.isCancelled, revision == token else { return }
+                apply(cached.page, offset: offset, authoritative: false)
+                if cached.fresh && !force { return }
+            }
             do {
                 let page = try await RadioAPI.search(query: query, offset: offset)
                 guard !Task.isCancelled, revision == token else { return }

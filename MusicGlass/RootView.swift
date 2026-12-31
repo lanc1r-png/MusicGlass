@@ -113,7 +113,7 @@ struct ArtworkView: View {
 
     var body: some View {
         ArtworkImage(image: image, corner: corner)
-            .task(id: "\(track?.id ?? "")|\(track.map { library.artworkRevision(for: $0.id) } ?? 0)") {
+            .task(id: "\(track?.id ?? "")|\(track.map { library.artworkRevision(for: $0.id) } ?? 0)|\(track?.fileModified?.timeIntervalSince1970 ?? 0)|\(track?.fileSize ?? -1)|\(ArtworkLoader.bucket(maxPixels))") {
                 guard let track else {
                     image = nil
                     return
