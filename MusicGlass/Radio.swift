@@ -3,41 +3,14 @@ import UIKit
 
 // MARK: - Модель станции
 
-struct RadioStation: Codable, Identifiable, Hashable {
-    let id: String
-    var name: String
-    var streamURL: String
-    var homepage: String
-    var favicon: String
-    var tags: String
-    var country: String
-    var countryCode: String
-    var codec: String
-    var bitrate: Int
-
-    var playerID: String { RadioID.prefix + id }
-
-    /// Главный жанр (первый тег).
-    var genre: String {
-        let first = tags.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { !$0.isEmpty } ?? ""
-        guard !first.isEmpty else { return "" }
-        return String(first.prefix(1)).uppercased() + String(first.dropFirst())
-    }
-
-    var subtitle: String {
-        let parts = [genre, country].filter { !$0.isEmpty }
-        return parts.isEmpty ? "Интернет-радио" : parts.joined(separator: " · ")
-    }
-}
-
 enum RadioID {
     static let prefix = "radio:"
     static func isRadio(_ t: Track) -> Bool { t.id.hasPrefix(prefix) }
 }
 
 extension RadioStation {
+    var playerID: String { RadioID.prefix + id }
+
     /// Представление станции для существующего плеера.
     var asTrack: Track {
         Track(id: playerID, folderID: "radio", relativePath: "",
@@ -50,9 +23,17 @@ extension RadioStation {
 final class RadioCatalog {
     static let shared = RadioCatalog()
     private var items: [String: RadioStation] = [:]
+    private var refreshed: [String: Date] = [:]
 
-    func register(_ list: [RadioStation]) {
-        for s in list { items[s.playerID] = s }
+    func register(_ list: [RadioStation], authoritative: Bool = false) {
+        for s in list {
+            if authoritative {
+                items[s.playerID] = s
+                refreshed[s.playerID] = Date()
+            } else if items[s.playerID] == nil || refreshed[s.playerID] == nil {
+                items[s.playerID] = s
+            }
+        }
     }
 
     func info(for track: Track) -> RadioStation? {
@@ -73,19 +54,47 @@ func playRadio(_ list: [RadioStation], at index: Int, player: PlayerStore) {
 final class RadioLibrary: ObservableObject {
     static let shared = RadioLibrary()
     @Published private(set) var favorites: [RadioStation] = []
+    @Published private(set) var recent: [RadioStation] = []
+    @Published private(set) var manual: [RadioStation] = []
+    @Published private(set) var storageError: String?
+    private var unreadableFiles = Set<String>()
 
-    private var fileURL: URL {
+    private func fileURL(_ name: String) -> URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("radio.json")
+        return dir.appendingPathComponent(name)
     }
 
     private init() {
-        if let data = try? Data(contentsOf: fileURL),
-           let list = try? JSONDecoder().decode([RadioStation].self, from: data) {
-            favorites = list
+        favorites = read("radio.json")
+        recent = read("radio-recent.json")
+        manual = read("radio-manual.json")
+        RadioCatalog.shared.register(favorites + recent + manual)
+    }
+
+    private func read(_ name: String) -> [RadioStation] {
+        let url = fileURL(name)
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        do {
+            return RadioRules.unique(try JSONDecoder().decode([RadioStation].self, from: Data(contentsOf: url)))
+        } catch {
+            unreadableFiles.insert(name)
+            storageError = "Не удалось прочитать сохранённые станции. Исходный файл сохранён."
+            return []
         }
-        RadioCatalog.shared.register(favorites)
+    }
+
+    @discardableResult
+    private func write(_ list: [RadioStation], _ name: String) -> Bool {
+        guard !unreadableFiles.contains(name) else { return false }
+        do {
+            let url = fileURL(name)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(list).write(to: url, options: .atomic)
+            return true
+        } catch {
+            storageError = "Не удалось сохранить список станций."
+            return false
+        }
     }
 
     func isFavorite(_ id: String) -> Bool {
@@ -93,15 +102,42 @@ final class RadioLibrary: ObservableObject {
     }
 
     func toggle(_ station: RadioStation) {
-        if let i = favorites.firstIndex(where: { $0.id == station.id }) {
-            favorites.remove(at: i)
-        } else {
-            favorites.insert(station, at: 0)
-            RadioCatalog.shared.register([station])
-        }
-        if let data = try? JSONEncoder().encode(favorites) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        var list = favorites
+        if let i = list.firstIndex(where: { $0.id == station.id }) { list.remove(at: i) }
+        else { list.insert(station, at: 0) }
+        if write(list, "radio.json") { favorites = list; RadioCatalog.shared.register([station]) }
+    }
+
+    func record(_ station: RadioStation) {
+        let list = RadioRules.appended(station, to: recent)
+        if write(list, "radio-recent.json") { recent = list }
+    }
+
+    func clearRecent() {
+        if write([], "radio-recent.json") { recent = [] }
+    }
+
+    func addManual(name: String, url: String) throws {
+        let station = try RadioStation.manual(name: name, url: url)
+        if manual.contains(where: { $0.streamURL == station.streamURL }) { return }
+        let list = [station] + manual
+        guard write(list, "radio-manual.json") else { throw RadioError.storage }
+        manual = list
+        RadioCatalog.shared.register([station])
+    }
+
+    func removeManual(_ station: RadioStation) {
+        let list = manual.filter { $0.id != station.id }
+        if write(list, "radio-manual.json") { manual = list }
+        // A favorite is an independent saved reference, never silently delete it.
+    }
+
+    func refresh(_ stations: [RadioStation]) {
+        let updates = Dictionary(uniqueKeysWithValues: RadioRules.unique(stations).map { ($0.id, $0) })
+        let fav = favorites.map { updates[$0.id] ?? $0 }
+        let hist = recent.map { updates[$0.id] ?? $0 }
+        if fav != favorites, write(fav, "radio.json") { favorites = fav }
+        if hist != recent, write(hist, "radio-recent.json") { recent = hist }
     }
 }
 
@@ -125,7 +161,7 @@ enum LogoLoader {
         guard let (data, resp) = try? await session.data(from: url) else { return nil }
         if let http = resp as? HTTPURLResponse, http.statusCode != 200 { return nil }
         guard data.count < 3_000_000 else { return nil }
-        return UIImage(data: data)
+        return ArtworkLoader.thumbnail(data, maxPixels: 512)
     }
 }
 
@@ -139,7 +175,7 @@ enum DiskCovers {
     }()
 
     private static func file(_ id: String, _ side: Int, _ tag: String) -> URL {
-        dir.appendingPathComponent("\(id)_\(side)_\(tag).jpg")
+        dir.appendingPathComponent("\(stableFileHash(id))_\(side)_\(tag).jpg")
     }
 
     static func load(id: String, side: Int) -> UIImage? {
@@ -158,41 +194,49 @@ enum DiskCovers {
 
     static func save(_ image: UIImage, id: String, side: Int, hasLogo: Bool) {
         guard let data = image.jpegData(compressionQuality: 0.86) else { return }
-        try? data.write(to: file(id, side, hasLogo ? "L" : "I"), options: .atomic)
+        CacheDiskBudget.write(data, to: file(id, side, hasLogo ? "L" : "I"), maxBytes: CacheDiskBudget.radioCoverBytes)
     }
 }
 
 // MARK: - Обложка станции
 
 enum StationArt {
-    private static let cache = NSCache<NSString, UIImage>()
-    private static let logos = NSCache<NSString, UIImage>()
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>(); c.countLimit = 200; c.totalCostLimit = 24 * 1024 * 1024; return c
+    }()
+    private static let logos: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>(); c.countLimit = 100; c.totalCostLimit = 12 * 1024 * 1024; return c
+    }()
+    private static func cost(_ image: UIImage) -> Int {
+        Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+    }
 
     static func cover(for station: RadioStation, side: CGFloat) async -> UIImage {
-        let key = "\(station.id)|\(Int(side))" as NSString
+        let key = "\(station.id)|\(Int(side))|\(stableFileHash(station.favicon + station.homepage + station.name))" as NSString
+        let diskID = key as String
         if let hit = cache.object(forKey: key) { return hit }
-        if let disk = DiskCovers.load(id: station.id, side: Int(side)) {
-            cache.setObject(disk, forKey: key)
+        if let disk = DiskCovers.load(id: diskID, side: Int(side)) {
+            cache.setObject(disk, forKey: key, cost: cost(disk))
             return disk
         }
         let logo = await logo(for: station)
         let img = compose(logo: logo, name: station.name, side: side)
         // Если карточку уже пролистали и загрузка оборвалась, результат не запоминаем.
         if Task.isCancelled { return img }
-        cache.setObject(img, forKey: key)
-        DiskCovers.save(img, id: station.id, side: Int(side), hasLogo: logo != nil)
+        cache.setObject(img, forKey: key, cost: cost(img))
+        DiskCovers.save(img, id: diskID, side: Int(side), hasLogo: logo != nil)
         return img
     }
 
     /// Ищем логотип: из каталога, затем по сайту станции.
     static func logo(for station: RadioStation) async -> UIImage? {
-        let key = station.id as NSString
+        let key = "\(station.id)|\(stableFileHash(station.favicon + station.homepage))" as NSString
         if let hit = logos.object(forKey: key) { return hit }
         for u in logoCandidates(for: station) {
             if Task.isCancelled { return nil }
             if let img = await LogoLoader.image(from: u),
                min(img.size.width, img.size.height) >= 32 {
-                logos.setObject(img, forKey: key)
+                logos.setObject(img, forKey: key, cost: cost(img))
                 return img
             }
         }
@@ -307,8 +351,11 @@ struct StationCover: View {
 
     var body: some View {
         ArtworkImage(image: image, corner: corner)
-            .task(id: station.id) {
-                image = await StationArt.cover(for: station, side: side)
+            .task(id: "\(station.id)|\(station.favicon)|\(station.homepage)|\(station.name)|\(side)") {
+                image = nil
+                let value = await StationArt.cover(for: station, side: side)
+                guard !Task.isCancelled else { return }
+                image = value
             }
     }
 }
@@ -317,10 +364,10 @@ struct StationCover: View {
 
 private struct RadioCacheEntry: Codable {
     let date: Date
-    let stations: [RadioStation]
+    let page: RadioPage
 }
 
-/// Запоминает списки станций (в памяти и на диске), чтобы страны и жанры открывались мгновенно.
+/// Cache the raw pagination cursor, not the filtered station count.
 enum RadioCache {
     private static let lock = NSLock()
     private static var memory: [String: RadioCacheEntry] = [:]
@@ -334,40 +381,38 @@ enum RadioCache {
         return d
     }()
 
-    static func key(name: String?, tag: String?, countryCode: String?, limit: Int) -> String {
-        "n=\(name ?? "")|t=\(tag ?? "")|c=\(countryCode ?? "")|l=\(limit)"
-    }
-
     private static func file(for key: String) -> URL {
         dir.appendingPathComponent(stableFileHash(key) + ".json")
     }
 
-    static func get(_ key: String) -> (stations: [RadioStation], fresh: Bool)? {
+    static func get(_ key: String) -> (page: RadioPage, fresh: Bool)? {
         lock.lock()
         var entry = memory[key]
         lock.unlock()
-        if entry == nil,
-           let data = try? Data(contentsOf: file(for: key)),
-           let e = try? JSONDecoder().decode(RadioCacheEntry.self, from: data) {
-            entry = e
+        if entry == nil, let data = try? Data(contentsOf: file(for: key)),
+           let saved = try? JSONDecoder().decode(RadioCacheEntry.self, from: data) {
+            entry = saved
             lock.lock()
-            memory[key] = e
+            if memory.count >= 100, let oldest = memory.min(by: { $0.value.date < $1.value.date })?.key { memory.removeValue(forKey: oldest) }
+            memory[key] = saved
             lock.unlock()
         }
-        guard let e = entry, !e.stations.isEmpty else { return nil }
+        guard let e = entry else { return nil }
         let age = Date().timeIntervalSince(e.date)
-        guard age < keepFor else { return nil }
-        return (e.stations, age < freshFor)
+        guard age >= 0, age < keepFor else { return nil }
+        return (e.page, age < freshFor)
     }
 
-    static func put(_ key: String, _ list: [RadioStation]) {
-        guard !list.isEmpty else { return }
-        let e = RadioCacheEntry(date: Date(), stations: list)
+    static func put(_ key: String, _ page: RadioPage) {
+        let e = RadioCacheEntry(date: Date(), page: page)
         lock.lock()
+        if memory.count >= 100, let oldest = memory.min(by: { $0.value.date < $1.value.date })?.key {
+            memory.removeValue(forKey: oldest)
+        }
         memory[key] = e
         lock.unlock()
         if let data = try? JSONEncoder().encode(e) {
-            try? data.write(to: file(for: key), options: .atomic)
+            CacheDiskBudget.write(data, to: file(for: key), maxBytes: CacheDiskBudget.radioListBytes)
         }
     }
 }
@@ -375,21 +420,20 @@ enum RadioCache {
 // MARK: - API каталога Radio Browser
 
 enum RadioError: LocalizedError {
-    case network, decoding
+    case network, decoding, storage
 
     var errorDescription: String? {
         switch self {
         case .network: return "Не удалось связаться с каталогом станций. Проверьте интернет."
         case .decoding: return "Не удалось разобрать ответ каталога станций."
+        case .storage: return "Не удалось сохранить станцию."
         }
     }
 }
 
 private struct RadioLossy<T: Decodable>: Decodable {
     let value: T?
-    init(from decoder: Decoder) throws {
-        value = try? T(from: decoder)
-    }
+    init(from decoder: Decoder) throws { value = try? T(from: decoder) }
 }
 
 private struct StationDTO: Decodable {
@@ -405,110 +449,110 @@ private struct StationDTO: Decodable {
     let codec: String?
     let bitrate: Int?
     let lastcheckok: Int?
+    let language: String?
+    let hls: Int?
 
     var model: RadioStation? {
-        let stream = (url_resolved?.isEmpty == false ? url_resolved : url) ?? ""
-        guard !stream.isEmpty, lastcheckok != 0 else { return nil }
-        // AVPlayer не играет Ogg/Vorbis/Opus, такие станции пропускаем.
+        guard UUID(uuidString: stationuuid) != nil, lastcheckok != 0,
+              let stream = RadioRules.streamURL(url_resolved ?? "") ?? RadioRules.streamURL(url ?? "") else { return nil }
         let c = (codec ?? "").uppercased()
         if c.contains("OGG") || c.contains("VORBIS") || c.contains("OPUS") { return nil }
         let n = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !n.isEmpty else { return nil }
-        return RadioStation(id: stationuuid, name: n, streamURL: stream,
+        return RadioStation(id: stationuuid.lowercased(), name: n, streamURL: stream.absoluteString,
                             homepage: homepage ?? "", favicon: favicon ?? "",
                             tags: tags ?? "", country: country ?? "",
                             countryCode: countrycode ?? "", codec: codec ?? "",
-                            bitrate: bitrate ?? 0)
+                            bitrate: bitrate ?? 0, language: language, hls: hls.map { $0 == 1 })
     }
 }
 
 enum RadioAPI {
     private static let servers = [
-        "https://de1.api.radio-browser.info",
-        "https://de2.api.radio-browser.info",
-        "https://nl1.api.radio-browser.info",
-        "https://at1.api.radio-browser.info"
+        "https://de1.api.radio-browser.info", "https://de2.api.radio-browser.info",
+        "https://nl1.api.radio-browser.info", "https://at1.api.radio-browser.info"
     ]
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 8
+        config.httpMaximumConnectionsPerHost = 2
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+    static let pageSize = 60
 
-    /// Сохранённый список (если есть) и признак, что он ещё свежий.
-    static func cached(name: String? = nil, tag: String? = nil,
-                       countryCode: String? = nil,
-                       limit: Int = 60) -> (stations: [RadioStation], fresh: Bool)? {
-        RadioCache.get(RadioCache.key(name: name, tag: tag, countryCode: countryCode, limit: limit))
+    static func cached(query: RadioQuery, offset: Int = 0) async -> (page: RadioPage, fresh: Bool)? {
+        let key = query.cacheKey(offset: offset, limit: pageSize)
+        return await Task.detached(priority: .utility) { RadioCache.get(key) }.value
     }
 
-    static func search(name: String? = nil, tag: String? = nil,
-                       countryCode: String? = nil, limit: Int = 60) async throws -> [RadioStation] {
-        var items = [
-            URLQueryItem(name: "limit", value: "\(limit + 30)"),
+    static func search(query: RadioQuery, offset: Int = 0) async throws -> RadioPage {
+        let items = [
+            URLQueryItem(name: "limit", value: String(pageSize)),
+            URLQueryItem(name: "offset", value: String(offset)),
             URLQueryItem(name: "hidebroken", value: "true"),
             URLQueryItem(name: "order", value: "votes"),
             URLQueryItem(name: "reverse", value: "true")
-        ]
-        if let name, !name.isEmpty { items.append(URLQueryItem(name: "name", value: name)) }
-        if let tag, !tag.isEmpty { items.append(URLQueryItem(name: "tag", value: tag)) }
-        if let countryCode, !countryCode.isEmpty {
-            items.append(URLQueryItem(name: "countrycode", value: countryCode))
-        }
-
-        // Спрашиваем сразу два сервера, берём того, кто ответил первым.
-        // Если оба недоступны, пробуем два оставшихся.
-        let shuffled = servers.shuffled()
-        let list: [RadioStation]
-        do {
-            list = try await race(Array(shuffled.prefix(2)), items: items, limit: limit)
-        } catch {
-            if Task.isCancelled { throw error }
-            list = try await race(Array(shuffled.suffix(2)), items: items, limit: limit)
-        }
-        RadioCache.put(RadioCache.key(name: name, tag: tag, countryCode: countryCode, limit: limit), list)
-        return list
+        ] + query.items
+        let result = try await request(path: "/json/stations/search", items: items)
+        try Task.checkCancellation()
+        // Count raw rows even if malformed or locally filtered; never skip usable rows.
+        let page = RadioPage(stations: RadioRules.unique(result.compactMap { $0.value?.model }.filter(query.matchesFormat)),
+                             nextOffset: RadioRules.nextOffset(rawCount: result.count, offset: offset, limit: pageSize))
+        RadioCache.put(query.cacheKey(offset: offset, limit: pageSize), page)
+        return page
     }
 
-    private static func race(_ servers: [String], items: [URLQueryItem],
-                             limit: Int) async throws -> [RadioStation] {
-        try await withThrowingTaskGroup(of: [RadioStation].self) { group -> [RadioStation] in
-            for s in servers {
-                group.addTask { try await fetchOne(server: s, items: items, limit: limit) }
+    /// Only catalog UUIDs leave the device; manual URLs are never sent to the catalog.
+    static func refresh(id: String) async throws -> RadioStation? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        let data = try await request(path: "/json/stations/byuuid/" + id.lowercased(), items: [])
+        try Task.checkCancellation()
+        return data.compactMap { $0.value?.model }.first { $0.id == id.lowercased() }
+    }
+
+    private typealias Response = [RadioLossy<StationDTO>]
+
+    /// A fast empty result must not mask stations returned by another mirror.
+    /// One failure never discards a successful response; cancellation ends outstanding requests.
+    private static func request(path: String, items: [URLQueryItem]) async throws -> Response {
+        try await withThrowingTaskGroup(of: Response.self) { group in
+            for server in servers {
+                group.addTask { try await fetchOne(server: server, path: path, items: items) }
             }
+            var empty: Response?
             var lastError: Error = RadioError.network
-            while true {
+            while !group.isEmpty {
+                try Task.checkCancellation()
                 do {
-                    guard let list = try await group.next() else { break }
-                    group.cancelAll()
-                    return list
+                    guard let result = try await group.next() else { break }
+                    if result.contains(where: { $0.value?.model != nil }) {
+                        group.cancelAll()
+                        return result
+                    }
+                    if empty == nil || result.count > (empty?.count ?? 0) { empty = result }
                 } catch {
+                    try Task.checkCancellation()
                     lastError = error
                 }
             }
+            if let empty { return empty }
             throw lastError
         }
     }
 
-    private static func fetchOne(server: String, items: [URLQueryItem],
-                                 limit: Int) async throws -> [RadioStation] {
-        guard var comps = URLComponents(string: server + "/json/stations/search") else {
-            throw RadioError.network
-        }
-        comps.queryItems = items
+    private static func fetchOne(server: String, path: String, items: [URLQueryItem]) async throws -> Response {
+        guard var comps = URLComponents(string: server + path) else { throw RadioError.network }
+        if !items.isEmpty { comps.queryItems = items }
         guard let url = comps.url else { throw RadioError.network }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 6
+        req.timeoutInterval = 5
         req.setValue("Opal/1.0", forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw RadioError.network }
-        let decoded: [RadioLossy<StationDTO>]
-        do {
-            decoded = try JSONDecoder().decode([RadioLossy<StationDTO>].self, from: data)
-        } catch {
-            throw RadioError.decoding
-        }
-        var seen = Set<String>()
-        var out: [RadioStation] = []
-        for s in decoded.compactMap({ $0.value?.model }) {
-            if seen.insert(s.name.lowercased()).inserted { out.append(s) }
-            if out.count >= limit { break }
-        }
-        return out
+        guard data.count <= 4_000_000 else { throw RadioError.decoding }
+        do { return try JSONDecoder().decode(Response.self, from: data) }
+        catch { throw RadioError.decoding }
     }
 }

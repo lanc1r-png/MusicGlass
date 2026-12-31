@@ -17,6 +17,7 @@ struct NowPlayingScreen: View {
     @Namespace private var glassNS
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicType
 
     private var fg: Color { scheme == .dark ? .white : .black }
 
@@ -28,46 +29,23 @@ struct NowPlayingScreen: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if panel == .none {
-                Spacer(minLength: 28)
-                artworkView
-                Spacer(minLength: 24)
-                titleRow
-            } else {
-                compactHeader
-                    .padding(.top, 30)
-                Group {
-                    if panel == .lyrics && !player.usesAppleMusic {
-                        LyricsPanel(clock: player.clock, fg: fg)
-                    } else if player.usesAppleMusic {
-                        ContentUnavailableView("Очередь Apple Music", systemImage: "music.note.list",
-                                               description: Text("Очередью управляет системный плеер iOS."))
-                    } else {
-                        QueuePanel(fg: fg)
-                    }
+        GeometryReader { geo in
+            let constrained = geo.size.height < 670 || geo.size.width < 345 || dynamicType.isAccessibilitySize
+            if constrained {
+                ScrollView {
+                    playerLayout(compact: true, availableHeight: geo.size.height)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 12)
+                        .frame(maxWidth: 560)
+                        .frame(maxWidth: .infinity)
                 }
-                .frame(maxHeight: .infinity)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-
-            if player.isLive {
-                LiveRow()
-                    .padding(.top, 18)
+                // Ничего не обрезается в альбомной ориентации или с крупным шрифтом.
             } else {
-                ScrubSection(clock: player.clock)
-                    .padding(.top, 14)
+                playerLayout(compact: false, availableHeight: geo.size.height)
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 12)
             }
-
-            Spacer(minLength: 8)
-            transport
-            Spacer(minLength: 8)
-            VolumeRow(fg: fg)
-            Spacer(minLength: 10)
-            bottomRow
         }
-        .padding(.horizontal, 28)
-        .padding(.bottom, 12)
         .foregroundStyle(fg)
         .background { backdrop }
         .task(id: trackKey) { await updatePalette() }
@@ -81,9 +59,52 @@ struct NowPlayingScreen: View {
         }
     }
 
+    private func playerLayout(compact: Bool, availableHeight: CGFloat) -> some View {
+        VStack(spacing: compact ? 8 : 0) {
+            if panel == .none {
+                Spacer(minLength: compact ? 12 : 28)
+                artworkView
+                    .frame(maxWidth: compact ? min(260, max(120, availableHeight * 0.48)) : .infinity)
+                Spacer(minLength: compact ? 8 : 24)
+                titleRow
+            } else {
+                compactHeader
+                    .padding(.top, compact ? 12 : 30)
+                Group {
+                    if panel == .lyrics && !player.usesAppleMusic {
+                        LyricsPanel(clock: player.clock, fg: fg)
+                    } else if player.usesAppleMusic {
+                        ContentUnavailableView("Очередь Apple Music", systemImage: "music.note.list",
+                                               description: Text("Очередью управляет системный плеер iOS."))
+                    } else {
+                        QueuePanel(fg: fg)
+                    }
+                }
+                .frame(minHeight: compact ? max(200, availableHeight * 0.48) : 0,
+                       maxHeight: compact ? max(200, availableHeight * 0.48) : .infinity)
+                .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .bottom)))
+            }
+
+            if player.isLive {
+                LiveRow()
+                    .padding(.top, compact ? 8 : 18)
+            } else {
+                ScrubSection(clock: player.clock)
+                    .padding(.top, compact ? 4 : 7)
+            }
+
+            Spacer(minLength: compact ? 0 : 4)
+            transport(compact: compact)
+            Spacer(minLength: compact ? 0 : 4)
+            VolumeRow(fg: fg)
+            Spacer(minLength: compact ? 0 : 4)
+            bottomRow
+        }
+    }
+
     private func setPanel(_ p: NowPanel) {
         Haptics.tap()
-        withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.86)) {
             panel = panel == p ? .none : p
         }
     }
@@ -99,7 +120,7 @@ struct NowPlayingScreen: View {
                 .id(paletteKey + "\(scheme == .dark)")
                 .transition(.opacity)
         }
-        .animation(.easeInOut(duration: 1.2), value: paletteKey)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 1.2), value: paletteKey)
         .ignoresSafeArea()
     }
 
@@ -124,8 +145,8 @@ struct NowPlayingScreen: View {
         NowPlayingArtwork(image: player.artwork)
             .matchedGeometryEffect(id: "art", in: artNS)
             .shadow(color: .black.opacity(scheme == .dark ? 0.4 : 0.22), radius: 28, y: 18)
-            .scaleEffect(player.isPlaying ? 1.0 : 0.86)
-            .animation(.spring(response: 0.55, dampingFraction: 0.72), value: player.isPlaying)
+            .scaleEffect(reduceMotion || player.isPlaying ? 1.0 : 0.86)
+            .animation(reduceMotion ? nil : .spring(response: 0.55, dampingFraction: 0.72), value: player.isPlaying)
     }
 
     /// Шапка в режиме текста или очереди: маленькая обложка, название, сердечко и меню.
@@ -136,14 +157,17 @@ struct NowPlayingScreen: View {
                 .frame(width: 62, height: 62)
                 .shadow(color: .black.opacity(0.25), radius: 10, y: 5)
                 .onTapGesture { setPanel(panel) }
+                .accessibilityLabel(panel == .lyrics ? "Закрыть текст" : "Закрыть очередь")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { setPanel(panel) }
             VStack(alignment: .leading, spacing: 2) {
                 Text(player.displayTitle)
                     .font(.headline)
-                    .lineLimit(1)
+                    .lineLimit(dynamicType.isAccessibilitySize ? 3 : 1)
                 Text(player.displaySubtitle)
                     .font(.subheadline)
                     .foregroundStyle(fg.opacity(0.65))
-                    .lineLimit(1)
+                    .lineLimit(dynamicType.isAccessibilitySize ? 3 : 1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             glassButtons
@@ -169,11 +193,11 @@ struct NowPlayingScreen: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(player.displayTitle)
                     .font(.title2.weight(.bold))
-                    .lineLimit(1)
+                    .lineLimit(dynamicType.isAccessibilitySize ? 3 : 1)
                 Text(player.displaySubtitle)
                     .font(.title3)
                     .foregroundStyle(fg.opacity(0.65))
-                    .lineLimit(1)
+                    .lineLimit(dynamicType.isAccessibilitySize ? 3 : 1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             glassButtons
@@ -220,35 +244,41 @@ struct NowPlayingScreen: View {
                 .font(.system(size: 18, weight: .bold))
                 .frame(width: 40, height: 40)
                 .glassEffect(.regular.interactive(), in: .circle)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel("Дополнительные действия")
     }
 
     // Управление
 
-    private var transport: some View {
+    private func transport(compact: Bool) -> some View {
         HStack {
             Spacer()
-            transportButton("backward.fill", size: 38) { player.previous() }
+            transportButton("backward.fill", label: "Предыдущий трек", size: 38, compact: compact) { player.previous() }
             Spacer()
-            transportButton((player.isPlaying || player.isStartingAppleMusic) ? "pause.fill" : "play.fill", size: 58) {
+            let pausing = player.isPlaying || player.isStartingAppleMusic
+            transportButton(pausing ? "pause.fill" : "play.fill",
+                            label: pausing ? "Пауза" : "Воспроизвести", size: 58, compact: compact) {
                 player.togglePlayPause()
             }
             Spacer()
-            transportButton("forward.fill", size: 38) { player.next() }
+            transportButton("forward.fill", label: "Следующий трек", size: 38, compact: compact) { player.next() }
             Spacer()
         }
     }
 
-    private func transportButton(_ name: String, size: CGFloat,
+    private func transportButton(_ name: String, label: String, size: CGFloat, compact: Bool,
                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: name)
-                .font(.system(size: size))
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: 84, height: 84)
+                .font(.system(size: compact ? size * 0.82 : size))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .frame(width: compact ? 64 : 84, height: compact ? 64 : 84)
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressScaleStyle())
+        .accessibilityLabel(label)
     }
 
     /// Как в Apple Music: текст — AirPlay — очередь.
@@ -276,12 +306,14 @@ struct NowPlayingScreen: View {
             Image(systemName: name)
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(on ? fg : fg.opacity(0.55))
-                .contentTransition(.symbolEffect(.replace))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 .frame(width: 44, height: 44)
         }
         .buttonStyle(PressScaleStyle())
         .glassEffect(on ? .regular.interactive() : .identity, in: .circle)
         .glassEffectID(id, in: glassNS)
+        .accessibilityLabel(id == "lyrics" ? "Текст песни" : "Очередь")
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
@@ -291,6 +323,7 @@ struct QueuePanel: View {
     @EnvironmentObject var player: PlayerStore
     let fg: Color
     @State private var editMode: EditMode = .active
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let up = player.upcoming
@@ -345,7 +378,7 @@ struct QueuePanel: View {
                         }
                         .contextMenu {
                             Button(role: .destructive) {
-                                withAnimation { player.removeUpcoming(at: offset) }
+                                withAnimation(reduceMotion ? nil : .default) { player.removeUpcoming(at: offset) }
                             } label: {
                                 Label("Убрать из очереди", systemImage: "minus.circle")
                             }
@@ -368,16 +401,20 @@ struct QueuePanel: View {
     private func pill(_ icon: String, on: Bool, action: @escaping () -> Void) -> some View {
         Button {
             Haptics.tap()
-            withAnimation(.snappy) { action() }
+            withAnimation(reduceMotion ? nil : .snappy) { action() }
         } label: {
             Image(systemName: icon)
                 .font(.system(size: 14, weight: .bold))
                 .foregroundStyle(on ? Color.white : fg)
                 .contentTransition(.symbolEffect(.replace))
                 .frame(width: 46, height: 30)
+                .glassEffect(on ? .regular.tint(.pink).interactive() : .regular.interactive(), in: .capsule)
+                .frame(minWidth: 46, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .glassEffect(on ? .regular.tint(.pink).interactive() : .regular.interactive(), in: .capsule)
+        .accessibilityLabel(icon == "shuffle" ? "Перемешать" : "Повтор")
+        .accessibilityValue(on ? (icon == "repeat.1" ? "Один трек" : "Включено") : "Выключено")
     }
 }
 
@@ -412,15 +449,20 @@ struct NowPlayingArtwork: View {
 
 // MARK: - Упругая полоса (перемотка и громкость, как в Apple Music)
 
-/// При касании утолщается, тянется за пальцем относительно, а за краями пружинит.
+/// При касании утолщается; положение пальца определяет значение, даже при одиночном тапе.
 struct ElasticBar: View {
     let value: Double
     let fg: Color
     @Binding var active: Bool
+    var enabled = true
+    let accessibilityTitle: String
+    let accessibilityDisplayValue: String
     var onChange: (Double) -> Void
     var onEnd: (Double) -> Void
+    var onCancel: () -> Void = {}
+    var onAdjust: (Bool) -> Void
 
-    @State private var startValue: Double = 0
+    @GestureState private var gestureInProgress = false
     @State private var overflow: CGFloat = 0
     @State private var last: Double = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -429,7 +471,7 @@ struct ElasticBar: View {
     var body: some View {
         GeometryReader { geo in
             let w = max(geo.size.width, 1)
-            let v = min(max(value, 0), 1)
+            let v = ScrubGeometry.unit(value) ?? 0
             ZStack(alignment: .leading) {
                 Capsule().fill(fg.opacity(active ? 0.28 : 0.2))
                 Capsule()
@@ -441,35 +483,70 @@ struct ElasticBar: View {
                          anchor: overflow < 0 ? .trailing : .leading)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
+            .opacity(enabled ? 1 : 0.5)
             .gesture(
-                DragGesture(minimumDistance: 0)
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .updating($gestureInProgress) { _, state, _ in state = true }
                     .onChanged { g in
+                        guard enabled, let clamped = ScrubGeometry.fraction(at: Double(g.location.x), width: Double(w)) else { return }
                         if !active {
-                            startValue = v
                             last = v
                             haptic.prepare()
-                            withAnimation(reduceMotion ? .easeOut(duration: 0.15)
-                                                       : .spring(response: 0.3, dampingFraction: 0.62)) { active = true }
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.62)) { active = true }
                         }
-                        let raw = startValue + Double(g.translation.width / w)
-                        let clamped = min(max(raw, 0), 1)
-                        let over = CGFloat(raw - clamped) * w
-                        // При «Уменьшить движение» полоса не пружинит за краями.
+                        let over = g.location.x - CGFloat(clamped) * w
                         overflow = reduceMotion ? 0 : (over >= 0 ? 1 : -1) * pow(abs(over), 0.7)
                         if (clamped == 0 || clamped == 1) && last != clamped { haptic.impactOccurred() }
                         last = clamped
                         onChange(clamped)
                     }
-                    .onEnded { _ in
-                        let final = last
-                        withAnimation(reduceMotion ? .easeOut(duration: 0.2)
-                                                   : .spring(response: 0.45, dampingFraction: 0.55)) {
-                            active = false
-                            overflow = 0
+                    .onEnded { g in
+                        guard active, enabled, let final = ScrubGeometry.fraction(at: Double(g.location.x), width: Double(w)) else {
+                            cancelInteraction()
+                            return
                         }
                         onEnd(final)
+                        resetVisuals()
                     }
             )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityTitle)
+            .accessibilityValue(accessibilityDisplayValue)
+            .accessibilityAdjustableAction { direction in
+                guard enabled, !active else { return }
+                switch direction {
+                case .increment: onAdjust(true)
+                case .decrement: onAdjust(false)
+                @unknown default: break
+                }
+            }
+            .accessibilityRespondsToUserInteraction(enabled)
+        }
+        // GestureState сбрасывается также при системной отмене (смахивании листа, смене экрана).
+        .onChange(of: gestureInProgress) { _, inProgress in
+            if !inProgress && active {
+                Task { @MainActor in
+                    if !gestureInProgress && active { cancelInteraction() }
+                }
+            }
+        }
+        .onChange(of: enabled) { _, available in
+            if !available { cancelInteraction() }
+        }
+        .onDisappear { cancelInteraction() }
+    }
+
+    private func resetVisuals() {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.55)) {
+            active = false
+            overflow = 0
+        }
+    }
+
+    private func cancelInteraction() {
+        if active {
+            onCancel()
+            resetVisuals()
         }
     }
 }
@@ -481,18 +558,42 @@ struct ScrubSection: View {
     @ObservedObject var clock: PlayerClock
     @State private var active = false
     @State private var scrubValue: Double = 0
+    @State private var dragOwner: String?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var fg: Color { scheme == .dark ? .white : .black }
 
-    private var shown: Double { active ? scrubValue : clock.currentTime }
-    private var total: Double { max(clock.duration, 1) }
+    private var canSeek: Bool { player.seekInteractionID != nil && clock.duration.isFinite && clock.duration > 0 }
+    private var total: Double { canSeek ? clock.duration : 0 }
+    private var shown: Double {
+        let v = active && dragOwner == player.seekInteractionID ? scrubValue : clock.currentTime
+        return v.isFinite ? max(0, min(v, total)) : 0
+    }
 
     var body: some View {
-        VStack(spacing: 4) {
-            ElasticBar(value: shown / total, fg: fg, active: $active,
-                       onChange: { scrubValue = $0 * total },
-                       onEnd: { player.seek(to: $0 * total) })
-                .frame(height: 30)
+        VStack(spacing: 0) {
+            ElasticBar(value: total > 0 ? shown / total : 0, fg: fg, active: $active,
+                       enabled: canSeek, accessibilityTitle: "Позиция воспроизведения",
+                       accessibilityDisplayValue: canSeek ? "\(format(shown)) из \(format(total))" : "Перемотка недоступна",
+                       onChange: { fraction in
+                           if dragOwner == nil { dragOwner = player.seekInteractionID }
+                           guard dragOwner != nil, dragOwner == player.seekInteractionID else { return }
+                           scrubValue = fraction * total
+                       },
+                       onEnd: { fraction in
+                           if dragOwner != nil, dragOwner == player.seekInteractionID && canSeek {
+                               player.seek(to: fraction * total)
+                           }
+                           dragOwner = nil
+                       },
+                       onCancel: { dragOwner = nil },
+                       onAdjust: { forward in
+                           guard canSeek else { return }
+                           if let next = ScrubGeometry.adjustedPosition(clock.currentTime, duration: total, step: forward ? 10 : -10) {
+                               player.seek(to: next)
+                           }
+                       })
+                .frame(height: 44)
 
             HStack {
                 Text(format(shown))
@@ -501,23 +602,30 @@ struct ScrubSection: View {
             }
             .font(.caption.monospacedDigit().weight(active ? .semibold : .regular))
             .foregroundStyle(fg.opacity(active ? 0.9 : 0.55))
-            .scaleEffect(active ? 1.06 : 1)
-            .offset(y: active ? 3 : 0)
-            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: active)
+            .scaleEffect(active && !reduceMotion ? 1.06 : 1)
+            .offset(y: active && !reduceMotion ? 3 : 0)
+            .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.7), value: active)
+            .accessibilityHidden(true)
+        }
+        .onChange(of: player.seekInteractionID) { _, _ in
+            // Старая операция остаётся привязана к прежней дорожке, а не к новому треку.
+            if !active { dragOwner = nil }
         }
     }
 
     private func format(_ s: Double) -> String {
-        let t = Int(max(s, 0))
+        guard s.isFinite, s >= 0, s < Double(Int.max) else { return "0:00" }
+        let t = Int(s)
         return String(format: "%d:%02d", t / 60, t % 60)
     }
 }
 
 struct PressScaleStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.86 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.86 : 1)
+            .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.6), value: configuration.isPressed)
     }
 }
 
@@ -577,29 +685,40 @@ struct VolumeRow: View {
     let fg: Color
     @ObservedObject private var volume = SystemVolume.shared
     @State private var active = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "speaker.fill")
+                .accessibilityHidden(true)
                 .font(.footnote)
                 .foregroundStyle(fg.opacity(active ? 0.9 : 0.55))
-                .scaleEffect(active ? 1.18 : 1)
+                .scaleEffect(active && !reduceMotion ? 1.18 : 1)
             ElasticBar(value: volume.value, fg: fg, active: $active,
-                       onChange: { volume.set($0) },
-                       onEnd: { volume.set($0) })
-                .frame(height: 30)
+                       accessibilityTitle: "Громкость",
+                       accessibilityDisplayValue: "\(Int((ScrubGeometry.unit(volume.value) ?? 0) * 100))%",
+                       onChange: { value in volume.dragging = true; volume.set(value) },
+                       onEnd: { value in volume.set(value); volume.dragging = false },
+                       onCancel: { volume.dragging = false },
+                       onAdjust: { forward in
+                           if let adjusted = ScrubGeometry.unit(volume.value + (forward ? 0.05 : -0.05)) {
+                               volume.set(adjusted)
+                           }
+                       })
+                .frame(height: 44)
             Image(systemName: "speaker.wave.3.fill", variableValue: volume.value)
+                .accessibilityHidden(true)
                 .font(.footnote)
                 .foregroundStyle(fg.opacity(active ? 0.9 : 0.55))
-                .scaleEffect(active ? 1.18 : 1)
+                .scaleEffect(active && !reduceMotion ? 1.18 : 1)
         }
-        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: active)
+        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.7), value: active)
         .background {
             HiddenVolumeView()
                 .frame(width: 100, height: 30)
                 .allowsHitTesting(false)
         }
-        .onChange(of: active) { _, a in volume.dragging = a }
+        .onDisappear { volume.dragging = false }
     }
 }
 

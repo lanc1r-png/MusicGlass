@@ -24,7 +24,11 @@ struct MusicGlassApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         player.syncAppleMusic()
-                        Task { await library.rescan() }
+                        library.refreshOnActivation()
+                    } else {
+                        library.suspendActivationRefresh()
+                        player.persistQueue()
+                        ListeningStatsStore.shared.flush()
                     }
                 }
         }

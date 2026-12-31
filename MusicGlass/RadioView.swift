@@ -45,52 +45,180 @@ enum RadioShowcase {
 
 @MainActor
 final class RadioListModel: ObservableObject {
-    @Published var stations: [RadioStation] = []
-    @Published var isLoading = false
-    @Published var errorText: String?
+    @Published private(set) var stations: [RadioStation] = []
+    @Published private(set) var isLoading = false
+    @Published private(set) var errorText: String?
+    @Published private(set) var hasMore = false
     private var task: Task<Void, Never>?
+    private var activeQuery: RadioQuery?
+    private var nextOffset: Int?
+    private var revision = UUID()
+    private var failedOffset: Int?
 
-    func load(name: String? = nil, tag: String? = nil,
-              countryCode: String? = nil, debounce: Bool = false) {
+    func load(name: String? = nil, tag: String? = nil, countryCode: String? = nil,
+              filters: RadioFilters = RadioFilters(), debounce: Bool = false, force: Bool = false) {
         task?.cancel()
+        revision = UUID()
+        let query = RadioQuery(name: name, tag: tag, countryCode: countryCode, filters: filters)
+        if activeQuery != query || force { stations = []; nextOffset = nil; hasMore = false }
+        activeQuery = query
         errorText = nil
+        failedOffset = nil
+        fetch(query: query, offset: 0, debounce: debounce, loadCached: true, force: force)
+    }
 
-        // Сначала показываем сохранённый список (мгновенно), потом обновляем.
-        var showedCache = false
-        if let cached = RadioAPI.cached(name: name, tag: tag, countryCode: countryCode) {
-            stations = cached.stations
-            showedCache = true
-            if cached.fresh {
-                isLoading = false
-                return
-            }
-        }
+    func loadMore() {
+        guard !isLoading, let query = activeQuery, let offset = nextOffset else { return }
+        fetch(query: query, offset: offset)
+    }
 
+    func retry() {
+        guard !isLoading, let query = activeQuery else { return }
+        fetch(query: query, offset: failedOffset ?? 0)
+    }
+
+    private func fetch(query: RadioQuery, offset: Int, debounce: Bool = false, loadCached: Bool = false, force: Bool = false) {
+        task?.cancel()
+        let token = UUID()
+        revision = token
         isLoading = true
+        errorText = nil
+        failedOffset = nil
         task = Task {
+            defer { if revision == token { isLoading = false; task = nil } }
             if debounce { try? await Task.sleep(nanoseconds: 400_000_000) }
-            if Task.isCancelled { return }
-            do {
-                let list = try await RadioAPI.search(name: name, tag: tag, countryCode: countryCode)
-                if Task.isCancelled { return }
-                stations = list
-            } catch {
-                if Task.isCancelled { return }
-                // Если уже показан сохранённый список, ошибку не выводим.
-                if !showedCache {
-                    stations = []
-                    errorText = error.localizedDescription
-                }
+            guard !Task.isCancelled, revision == token else { return }
+            if loadCached, let cached = await RadioAPI.cached(query: query, offset: offset) {
+                guard !Task.isCancelled, revision == token else { return }
+                apply(cached.page, offset: offset, authoritative: false)
+                if cached.fresh && !force { return }
             }
-            isLoading = false
+            do {
+                let page = try await RadioAPI.search(query: query, offset: offset)
+                guard !Task.isCancelled, revision == token else { return }
+                apply(page, offset: offset, authoritative: true)
+            } catch {
+                guard !Task.isCancelled, revision == token else { return }
+                failedOffset = offset
+                errorText = "Каталог временно недоступен. " + (stations.isEmpty ? "Попробуйте ещё раз." : "Показаны уже загруженные станции.")
+            }
         }
+    }
+
+    private func apply(_ page: RadioPage, offset: Int, authoritative: Bool) {
+        stations = RadioRules.unique((offset == 0 ? [] : stations) + page.stations)
+        nextOffset = page.nextOffset
+        hasMore = nextOffset != nil
+        RadioCatalog.shared.register(page.stations, authoritative: authoritative)
+        if authoritative { RadioLibrary.shared.refresh(page.stations) }
     }
 
     func clear() {
         task?.cancel()
+        task = nil
+        revision = UUID()
+        activeQuery = nil
+        nextOffset = nil
+        failedOffset = nil
         stations = []
+        hasMore = false
         isLoading = false
         errorText = nil
+    }
+}
+
+struct RadioPagingFooter: View {
+    @ObservedObject var model: RadioListModel
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if model.isLoading && !model.stations.isEmpty { ProgressView() }
+            if let error = model.errorText, !model.stations.isEmpty {
+                Text(error).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("Повторить") { model.retry() }
+            } else if model.hasMore && !model.isLoading {
+                Button("Загрузить ещё") { model.loadMore() }
+                    .buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+struct RadioFilterSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var filters: RadioFilters
+    var fixedCountry: Bool = false
+    @State private var draft = RadioFilters()
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !fixedCountry {
+                    Picker("Страна", selection: $draft.countryCode) {
+                        Text("Все страны").tag("")
+                        ForEach(RadioShowcase.countries) { Text($0.title).tag($0.id) }
+                    }
+                }
+                TextField("Язык (например, russian)", text: $draft.language)
+                    .autocorrectionDisabled()
+                Picker("Кодек", selection: $draft.codec) {
+                    Text("Любой").tag("")
+                    ForEach(["MP3", "AAC", "AAC+", "FLAC"], id: \.self) { Text($0).tag($0) }
+                }
+                Picker("Минимальный битрейт", selection: $draft.minBitrate) {
+                    Text("Любой").tag(0)
+                    ForEach([64, 96, 128, 192, 256, 320], id: \.self) { Text("\($0) кбит/с").tag($0) }
+                }
+                Picker("Формат", selection: $draft.format) {
+                    ForEach(RadioFormat.allCases) { Text($0.title).tag($0) }
+                }
+                Button("Сбросить фильтры") { draft = RadioFilters() }
+            }
+            .navigationTitle("Фильтры станций")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { filters = draft; dismiss() }
+                }
+            }
+            .onAppear { draft = filters }
+        }
+    }
+}
+
+struct ManualRadioSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var library = RadioLibrary.shared
+    @State private var name = ""
+    @State private var address = ""
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Название станции", text: $name)
+                TextField("HTTP(S)-ссылка на прямой эфир", text: $address)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Text("Ссылка хранится только на устройстве. Не вставляйте ссылки с паролями и токенами.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if let error { Text(error).foregroundStyle(.red).font(.footnote) }
+            }
+            .navigationTitle("Добавить станцию")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Добавить") {
+                        do { try library.addManual(name: name, url: address); dismiss() }
+                        catch { self.error = "Не удалось добавить станцию. Проверьте прямой адрес и данные." }
+                    }.disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
     }
 }
 
@@ -135,9 +263,14 @@ struct StationCard: View {
                 Label(lib.isFavorite(station.id) ? "Убрать из «Моих станций»" : "В «Мои станции»",
                       systemImage: lib.isFavorite(station.id) ? "heart.slash" : "heart")
             }
-            if !station.homepage.isEmpty, let url = URL(string: station.homepage) {
+            if let url = RadioRules.streamURL(station.homepage) {
                 Link(destination: url) {
                     Label("Сайт станции", systemImage: "safari")
+                }
+            }
+            if station.isManual {
+                Button(role: .destructive) { lib.removeManual(station) } label: {
+                    Label("Удалить из добавленных", systemImage: "trash")
                 }
             }
         }
@@ -169,6 +302,10 @@ struct RadioView: View {
     @StateObject private var popular = RadioListModel()
     @StateObject private var found = RadioListModel()
     @State private var query = ""
+    @State private var filters = RadioFilters()
+    @State private var showFilters = false
+    @State private var showManual = false
+    @State private var clearRecent = false
 
     private var trimmed: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -191,11 +328,31 @@ struct RadioView: View {
                 if t.isEmpty {
                     found.clear()
                 } else {
-                    found.load(name: t, debounce: true)
+                    found.load(name: t, filters: filters, debounce: true)
                 }
             }
             .task {
-                if popular.stations.isEmpty { popular.load() }
+                if popular.stations.isEmpty { popular.load(filters: filters) }
+            }
+            .onChange(of: filters) { _, value in
+                popular.load(filters: value)
+                if !trimmed.isEmpty { found.load(name: trimmed, filters: value) }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showFilters = true } label: {
+                        Image(systemName: filters.active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                    }.accessibilityLabel("Фильтры станций")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showManual = true } label: { Image(systemName: "plus") }
+                        .accessibilityLabel("Добавить станцию")
+                }
+            }
+            .sheet(isPresented: $showFilters) { RadioFilterSheet(filters: $filters) }
+            .sheet(isPresented: $showManual) { ManualRadioSheet() }
+            .confirmationDialog("Очистить историю радио?", isPresented: $clearRecent) {
+                Button("Очистить", role: .destructive) { lib.clearRecent() }
             }
         }
         .playbackErrorAlert()
@@ -207,6 +364,17 @@ struct RadioView: View {
         VStack(alignment: .leading, spacing: 28) {
             if !lib.favorites.isEmpty {
                 section("Мои станции") { favoritesShelf }
+            }
+            if !lib.manual.isEmpty { section("Добавленные вручную") { shelf(lib.manual) } }
+            if !lib.recent.isEmpty {
+                section("Недавно слушали") {
+                    shelf(lib.recent)
+                    Button("Очистить историю") { clearRecent = true }.font(.footnote)
+                }
+            }
+            if let error = lib.storageError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             section("Жанры") { genreRow }
             section("Страны") { countryRow }
@@ -230,14 +398,16 @@ struct RadioView: View {
         }
     }
 
-    private var favoritesShelf: some View {
+    private var favoritesShelf: some View { shelf(lib.favorites) }
+
+    private func shelf(_ stations: [RadioStation]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(alignment: .top, spacing: 16) {
-                ForEach(Array(lib.favorites.enumerated()), id: \.element.id) { index, s in
+                ForEach(Array(stations.enumerated()), id: \.element.id) { index, s in
                     StationCard(station: s)
                         .frame(width: 150)
                         .onTapGesture {
-                            if let player { playRadio(lib.favorites, at: index, player: player) }
+                            if let player { playRadio(stations, at: index, player: player) }
                         }
                 }
             }
@@ -295,9 +465,11 @@ struct RadioView: View {
         if popular.isLoading && popular.stations.isEmpty {
             ProgressView().frame(maxWidth: .infinity).padding(.vertical, 20)
         } else if let e = popular.errorText, popular.stations.isEmpty {
-            errorBlock(e) { popular.load() }
+            errorBlock(e) { popular.retry() }
         } else {
             StationGrid(stations: popular.stations)
+            if popular.stations.isEmpty && !popular.hasMore { Text("Станции не найдены").foregroundStyle(.secondary) }
+            RadioPagingFooter(model: popular)
         }
     }
 
@@ -309,12 +481,13 @@ struct RadioView: View {
             if found.isLoading && found.stations.isEmpty {
                 ProgressView().padding(.top, 40)
             } else if let e = found.errorText, found.stations.isEmpty {
-                errorBlock(e) { found.load(name: trimmed) }
+                errorBlock(e) { found.retry() }
             } else if found.stations.isEmpty {
                 ContentUnavailableView.search(text: query)
             } else {
                 StationGrid(stations: found.stations)
             }
+            RadioPagingFooter(model: found)
         }
         .padding(.horizontal, 20)
         .padding(.top, 8)
@@ -340,6 +513,8 @@ struct RadioListView: View {
     let tag: String?
     let countryCode: String?
     @StateObject private var model = RadioListModel()
+    @State private var filters = RadioFilters()
+    @State private var showFilters = false
 
     var body: some View {
         ScrollView {
@@ -352,7 +527,7 @@ struct RadioListView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                         Button("Повторить") {
-                            model.load(tag: tag, countryCode: countryCode)
+                            model.retry()
                         }
                     }
                     .padding(.top, 40)
@@ -364,14 +539,24 @@ struct RadioListView: View {
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 24)
+            RadioPagingFooter(model: model).padding(.bottom, 20)
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.large)
         .task {
             if model.stations.isEmpty {
-                model.load(tag: tag, countryCode: countryCode)
+                model.load(tag: tag, countryCode: countryCode, filters: filters)
             }
         }
+        .onChange(of: filters) { _, value in model.load(tag: tag, countryCode: countryCode, filters: value) }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showFilters = true } label: {
+                    Image(systemName: filters.active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                }.accessibilityLabel("Фильтры станций")
+            }
+        }
+        .sheet(isPresented: $showFilters) { RadioFilterSheet(filters: $filters, fixedCountry: countryCode != nil) }
     }
 }
 
@@ -384,10 +569,13 @@ struct LiveRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "dot.radiowaves.left.and.right")
-                .symbolEffect(.variableColor.iterative, isActive: player.isPlaying)
-            Text("В прямом эфире")
+                .symbolEffect(.variableColor.iterative, isActive: player.isActuallyPlaying)
+            Text(player.isActuallyPlaying ? "В прямом эфире" : player.isPlaying ? "Подключение…" : "Эфир остановлен")
                 .font(.footnote.weight(.semibold))
             Spacer()
+            if !player.isPlaying {
+                Button("Повторить") { player.resume() }.buttonStyle(.borderless)
+            }
         }
         .foregroundStyle(Color.primary.opacity(0.7))
         .frame(height: 44, alignment: .center)

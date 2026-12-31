@@ -10,6 +10,7 @@ struct LibraryCategory: Codable, Identifiable, Hashable {
     var isCustom: Bool
     var hidden: Bool
     var trackIDs: [String]
+    var smartRule: PlaylistRule? = nil
 }
 
 enum CategoryPalette {
@@ -54,10 +55,17 @@ final class LibraryLayout: ObservableObject {
         LibraryCategory(id: "albums", title: "Альбомы", icon: "square.stack",
                         colorName: "primary", isCustom: false, hidden: false, trackIDs: []),
         LibraryCategory(id: "songs", title: "Песни", icon: "music.note",
+                        colorName: "primary", isCustom: false, hidden: false, trackIDs: []),
+        LibraryCategory(id: "playlists", title: "Плейлисты", icon: "music.note.list",
+                        colorName: "primary", isCustom: false, hidden: false, trackIDs: []),
+        LibraryCategory(id: "history", title: "Недавно слушали", icon: "clock",
                         colorName: "primary", isCustom: false, hidden: false, trackIDs: [])
     ]
 
     var custom: [LibraryCategory] { items.filter { $0.isCustom } }
+    var manual: [LibraryCategory] { custom.filter { $0.smartRule == nil } }
+    @Published private(set) var warning: String?
+    private var configurationReadable = true
 
     private var fileURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -67,9 +75,14 @@ final class LibraryLayout: ObservableObject {
 
     private init() {
         var loaded: [LibraryCategory] = []
-        if let data = try? Data(contentsOf: fileURL),
-           let list = try? JSONDecoder().decode([LibraryCategory].self, from: data) {
-            loaded = list
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            do {
+                loaded = try JSONDecoder().decode([LibraryCategory].self, from: Data(contentsOf: fileURL))
+                guard Set(loaded.map(\.id)).count == loaded.count else { throw CocoaError(.fileReadCorruptFile) }
+            } catch {
+                configurationReadable = false
+                warning = "Не удалось прочитать плейлисты. Исходный файл сохранён."
+            }
         }
         var result: [LibraryCategory] = []
         for item in loaded {
@@ -102,11 +115,26 @@ final class LibraryLayout: ObservableObject {
         save()
     }
 
-    func create(title: String, icon: String, colorName: String) {
+    func create(title: String, icon: String, colorName: String, rule: PlaylistRule? = nil, trackIDs: [String] = []) {
+        guard configurationReadable else { return }
+        var seen = Set<String>()
+        let ids = trackIDs.filter { seen.insert($0).inserted }
         let c = LibraryCategory(id: "custom-" + UUID().uuidString, title: title, icon: icon,
-                                colorName: colorName, isCustom: true, hidden: false, trackIDs: [])
+                                colorName: colorName, isCustom: true, hidden: false, trackIDs: ids,
+                                smartRule: rule)
         items.append(c)
         Haptics.tap()
+        save()
+    }
+
+    func moveTracks(_ id: String, visibleIDs: [String], from: IndexSet, to: Int) {
+        guard let i = items.firstIndex(where: { $0.id == id && $0.isCustom && $0.smartRule == nil }) else { return }
+        var reordered = visibleIDs
+        reordered.move(fromOffsets: from, toOffset: to)
+        let visible = Set(visibleIDs)
+        var iterator = reordered.makeIterator()
+        // Keep unavailable/missing IDs in their original slots so reconnect restores them.
+        items[i].trackIDs = items[i].trackIDs.map { visible.contains($0) ? (iterator.next() ?? $0) : $0 }
         save()
     }
 
@@ -131,7 +159,7 @@ final class LibraryLayout: ObservableObject {
 
     /// Добавляет песни в категорию, а если они все уже там, убирает.
     func toggle(_ trackIDs: [String], in id: String) {
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let i = items.firstIndex(where: { $0.id == id && $0.smartRule == nil }) else { return }
         if containsAll(trackIDs, in: id) {
             let set = Set(trackIDs)
             items[i].trackIDs.removeAll { set.contains($0) }
@@ -152,9 +180,11 @@ final class LibraryLayout: ObservableObject {
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(items) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        guard configurationReadable else { return }
+        do {
+            try JSONEncoder().encode(items).write(to: fileURL, options: .atomic)
+            warning = nil
+        } catch { warning = "Не удалось сохранить плейлисты. Проверьте свободное место." }
     }
 }
 
@@ -165,7 +195,7 @@ struct AddToCategoryMenu: View {
     let tracks: [Track]
 
     var body: some View {
-        let custom = layout.custom
+        let custom = layout.manual
         if !custom.isEmpty {
             Menu {
                 ForEach(custom) { c in

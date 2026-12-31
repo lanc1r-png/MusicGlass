@@ -303,63 +303,68 @@ struct SearchView: View {
     @EnvironmentObject var library: LibraryStore
     @Environment(\.playerControl) private var player
     @State private var query = ""
-    /// Запрос с небольшой задержкой: фильтр не пересчитывается на каждую букву.
-    @State private var debounced = ""
+    @State private var results: [Track] = []
+    @State private var completed: SearchRequest?
+    @State private var visibleCount = 100
 
-    private var results: [Track] {
-        let q = debounced.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return [] }
-        let found = library.tracks.filter {
-            $0.title.localizedCaseInsensitiveContains(q)
-                || $0.artist.localizedCaseInsensitiveContains(q)
-                || $0.album.localizedCaseInsensitiveContains(q)
-        }
-        return Array(found.prefix(300))
+    private struct SearchRequest: Hashable {
+        let query: String
+        let revision: Int
     }
+    private var request: SearchRequest { SearchRequest(query: query, revision: library.trackRevision) }
 
     var body: some View {
         NavigationStack {
             Group {
-                if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ContentUnavailableView("Поиск по медиатеке",
                                            systemImage: "magnifyingglass",
                                            description: Text("Песни, альбомы и исполнители"))
+                } else if completed != request {
+                    ProgressView("Поиск…")
+                } else if results.isEmpty {
+                    ContentUnavailableView.search(text: query)
                 } else {
-                    let list = results
-                    if list.isEmpty {
-                        // Пока запрос ещё «доезжает», не показываем «ничего не найдено».
-                        if debounced == query {
-                            ContentUnavailableView.search(text: query)
-                        } else {
-                            Color.clear
+                    List {
+                        ForEach(Array(results.prefix(visibleCount).enumerated()), id: \.element.id) { index, track in
+                            TrackRow(track: track)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    Haptics.tap()
+                                    player?.play(results, startAt: index)
+                                }
                         }
-                    } else {
-                        List {
-                            ForEach(Array(list.enumerated()), id: \.element.id) { index, track in
-                                TrackRow(track: track)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        Haptics.tap()
-                                        player?.play(list, startAt: index)
-                                    }
+                        if visibleCount < results.count {
+                            Button("Показать ещё · \(results.count - visibleCount)") {
+                                visibleCount += 100
                             }
+                            .frame(maxWidth: .infinity)
                         }
-                        .listStyle(.plain)
-                        .scrollEdgeEffectStyle(.soft, for: .all)
-                .scrollEdgeEffectStyle(.soft, for: .all)
-                .contentMargins(.bottom, 24, for: .scrollContent)
                     }
+                    .listStyle(.plain)
+                    .scrollEdgeEffectStyle(.soft, for: .all)
+                    .contentMargins(.bottom, 24, for: .scrollContent)
                 }
             }
             .navigationTitle("Поиск")
             .searchable(text: $query, prompt: "Песни, альбомы, исполнители")
-            .task(id: query) {
-                if query.isEmpty {
-                    debounced = ""
-                    return
-                }
+            .task(id: request) {
+                let key = request
+                let tokens = MusicOrganization.normalized(key.query).split(separator: " ").map(String.init)
+                guard !tokens.isEmpty else { results = []; completed = key; return }
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                if !Task.isCancelled { debounced = query }
+                guard !Task.isCancelled else { return }
+                let snapshot = library.tracks
+                let matches = await Task.detached(priority: .userInitiated) {
+                    snapshot.filter { track in
+                        let haystack = MusicOrganization.normalized([track.title, track.artist, track.album, track.albumArtist ?? ""].joined(separator: " "))
+                        return tokens.allSatisfy { haystack.contains($0) }
+                    }
+                }.value
+                guard !Task.isCancelled, key == request else { return }
+                results = matches
+                visibleCount = 100
+                completed = key
             }
         }
     }

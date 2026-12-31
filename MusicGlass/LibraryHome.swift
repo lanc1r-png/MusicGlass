@@ -1,5 +1,6 @@
 import SwiftUI
 import PhotosUI
+import UniformTypeIdentifiers
 import UIKit
 
 // MARK: - Строка категории в стиле Apple Music
@@ -36,6 +37,7 @@ struct LibraryView: View {
     @EnvironmentObject var library: LibraryStore
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var layout = LibraryLayout.shared
+    @ObservedObject private var stats = ListeningStatsStore.shared
     @AppStorage("profileName") private var profileName = ""
 
     @State private var recent: [Album] = []
@@ -243,6 +245,8 @@ struct LibraryView: View {
         case "artists": ArtistsView()
         case "albums": AlbumsView()
         case "songs": SongsView(title: "Песни", tracks: library.tracks, indexed: true)
+        case "playlists": PlaylistsView()
+        case "history": ListeningHistoryView()
         default: CustomCategoryView(categoryID: item.id)
         }
     }
@@ -253,7 +257,10 @@ struct LibraryView: View {
         case "artists": return "\(library.artists.count)"
         case "albums": return "\(library.albums.count)"
         case "songs": return "\(library.tracks.count)"
+        case "playlists": return "\(layout.custom.count)"
+        case "history": return "\(PlaylistRule.recent.tracks(in: library, stats: stats, favorites: favorites).count)"
         default:
+            if let rule = item.smartRule { return "\(rule.tracks(in: library, stats: stats, favorites: favorites).count)" }
             return "\(item.trackIDs.filter { library.trackIDs.contains($0) }.count)"
         }
     }
@@ -396,15 +403,18 @@ struct RecentAlbumCard: View {
 
 struct CustomCategoryView: View {
     @EnvironmentObject var library: LibraryStore
+    @ObservedObject private var stats = ListeningStatsStore.shared
     @Environment(\.playerControl) private var player
     @ObservedObject private var layout = LibraryLayout.shared
     let categoryID: String
     @State private var showEditor = false
+    @ObservedObject private var favorites = FavoritesStore.shared
 
     private var category: LibraryCategory? { layout.category(categoryID) }
 
     private var tracks: [Track] {
         guard let c = category else { return [] }
+        if let rule = c.smartRule { return rule.tracks(in: library, stats: stats, favorites: favorites) }
         return c.trackIDs.compactMap { library.byID[$0] }
     }
 
@@ -415,7 +425,7 @@ struct CustomCategoryView: View {
                 ContentUnavailableView(
                     category?.title ?? "Категория",
                     systemImage: category?.icon ?? "music.note",
-                    description: Text("Добавляйте песни через «⋯» → «Добавить в категорию» или долгим нажатием на альбом.")
+                    description: Text(category?.smartRule == nil ? "Добавляйте песни через «⋯» → «Добавить в категорию» или долгим нажатием на альбом." : "Подборка заполнится автоматически, когда появятся подходящие песни.")
                 )
             } else {
                 List {
@@ -428,9 +438,12 @@ struct CustomCategoryView: View {
                                 player?.play(list, startAt: index)
                             }
                     }
-                    .onDelete { offsets in
+                    .onDelete(perform: category?.smartRule == nil ? { offsets in
                         layout.remove(offsets.map { list[$0].id }, from: categoryID)
-                    }
+                    } : nil)
+                    .onMove(perform: category?.smartRule == nil ? { from, to in
+                        layout.moveTracks(categoryID, visibleIDs: list.map(\.id), from: from, to: to)
+                    } : nil)
                 }
                 .listStyle(.plain)
                 .scrollEdgeEffectStyle(.soft, for: .all)
@@ -440,7 +453,8 @@ struct CustomCategoryView: View {
         .navigationTitle(category?.title ?? "")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if category?.smartRule == nil { EditButton() }
                 Button {
                     showEditor = true
                 } label: {
@@ -462,12 +476,14 @@ struct CategoryEditorView: View {
     @State private var title: String
     @State private var icon: String
     @State private var colorName: String
+    @State private var rule: PlaylistRule?
 
     init(existing: LibraryCategory?) {
         self.existing = existing
         _title = State(initialValue: existing?.title ?? "")
         _icon = State(initialValue: existing?.icon ?? "heart.fill")
         _colorName = State(initialValue: existing?.colorName ?? "pink")
+        _rule = State(initialValue: existing?.smartRule)
     }
 
     private var color: Color { CategoryPalette.color(colorName) }
@@ -497,6 +513,15 @@ struct CategoryEditorView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
+                }
+
+                if existing == nil {
+                    Section("Тип плейлиста") {
+                        Picker("Подборка", selection: $rule) {
+                            Text("Ручная").tag(Optional<PlaylistRule>.none)
+                            ForEach(PlaylistRule.allCases) { value in Text(value.title).tag(Optional(value)) }
+                        }
+                    }
                 }
 
                 Section("Цвет") {
@@ -549,7 +574,7 @@ struct CategoryEditorView: View {
                         if let existing {
                             LibraryLayout.shared.update(existing.id, title: trimmed, icon: icon, colorName: colorName)
                         } else {
-                            LibraryLayout.shared.create(title: trimmed, icon: icon, colorName: colorName)
+                            LibraryLayout.shared.create(title: trimmed, icon: icon, colorName: colorName, rule: rule)
                         }
                         dismiss()
                     }
@@ -646,10 +671,19 @@ struct ProfileView: View {
     @ObservedObject private var layout = LibraryLayout.shared
     @ObservedObject private var avatar = AvatarStore.shared
     @AppStorage("profileName") private var name = ""
+    @Environment(\.playerControl) private var playbackSettingsPlayer
     @Environment(\.dismiss) private var dismiss
     @State private var pickerItem: PhotosPickerItem?
     @State private var loadingPhoto = false
+    @State private var folderPicker = false
+    @State private var reconnectingFolder: ExternalMusicFolder?
+    @State private var folderMessage: String?
     @AppStorage(PlaybackSettings.crossfadeKey) private var crossfade: Double = 0
+    @AppStorage(PlaybackSettings.replayGainKey) private var replayGain = false
+    @AppStorage(PlaybackSettings.eqEnabledKey) private var eqEnabled = false
+    @AppStorage(PlaybackSettings.eqLowKey) private var eqLow = 0.0
+    @AppStorage(PlaybackSettings.eqMidKey) private var eqMid = 0.0
+    @AppStorage(PlaybackSettings.eqHighKey) private var eqHigh = 0.0
 
     private var filesAppURL: URL? {
         let path = library.musicFolderURL.path
@@ -712,6 +746,41 @@ struct ProfileView: View {
                             Label("Открыть папку «Музыка»", systemImage: "folder")
                         }
                     }
+                    Label("Родная папка Opal · всегда включена", systemImage: "checkmark.circle")
+                        .foregroundStyle(.secondary)
+                    ForEach(library.externalFolders) { folder in
+                        HStack {
+                            Label(folder.name, systemImage: library.externalFolderAvailable(folder) ? "folder" : "exclamationmark.triangle")
+                            Spacer()
+                            Button {
+                                reconnectingFolder = folder
+                                folderPicker = true
+                            } label: {
+                                Image(systemName: "arrow.clockwise.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Подключить папку снова")
+                            Button(role: .destructive) {
+                                Task {
+                                    do { try await library.removeExternalFolder(folder) }
+                                    catch { folderMessage = error.localizedDescription }
+                                }
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Отключить папку \(folder.name)")
+                        }
+                    }
+                    Button {
+                        reconnectingFolder = nil
+                        folderPicker = true
+                    } label: {
+                        Label("Добавить внешнюю папку", systemImage: "folder.badge.plus")
+                    }
+                    if let warning = library.scanWarning {
+                        Text(warning).font(.footnote).foregroundStyle(.secondary)
+                    }
                     Button {
                         Task { await library.rescan(userInitiated: true) }
                     } label: {
@@ -728,7 +797,7 @@ struct ProfileView: View {
                 } header: {
                     Text("Музыка")
                 } footer: {
-                    Text("Кладите аудиофайлы или целые папки в «Файлы» → «На iPhone» → «Opal» → «Музыка». Файлы читаются на месте и никуда не копируются, медиатека обновляется сама при каждом открытии приложения.")
+                    Text("Родная папка всегда входит в медиатеку. Можно добавить папки из «Файлов» и iCloud Drive. Внешние файлы читаются на месте и не изменяются; отключение папки не удаляет файлы. Перед редактированием MP3 оригинал сохраняется в папке «Резервные копии тегов».")
                 }
 
                 Section {
@@ -748,12 +817,36 @@ struct ProfileView: View {
                             Slider(value: $crossfade, in: 1...12, step: 1)
                         }
                     }
+                    Toggle(isOn: $replayGain) {
+                        Label("ReplayGain", systemImage: "waveform.path")
+                    }
+                    Text("Для локальных MP3 и FLAC с поддерживаемыми тегами. Приглушает громкие песни без усиления и изменения файлов; применяется со следующего трека.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Toggle(isOn: $eqEnabled) {
+                        Label("Эквалайзер", systemImage: "slider.horizontal.3")
+                    }
+                    if eqEnabled {
+                        VStack(alignment: .leading, spacing: 12) {
+                            eqSlider("Низкие", value: $eqLow)
+                            eqSlider("Средние", value: $eqMid)
+                            eqSlider("Высокие", value: $eqHigh)
+                            Button("Сбросить эквалайзер") {
+                                eqLow = 0
+                                eqMid = 0
+                                eqHigh = 0
+                            }
+                        }
+                        Text("Три полосы, ±6 дБ, авто-запас громкости. Обрабатывает поддерживаемый локальный PCM при воспроизведении; не меняет файлы. Настройки для следующего загруженного трека, не для Apple Music и радио.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 } header: {
                     Text("Воспроизведение")
                 } footer: {
                     Text(crossfade > 0
                          ? "Конец трека плавно затихает, а следующий так же плавно нарастает."
-                         : "Треки идут друг за другом без паузы: следующий загружается заранее.")
+                         : "Следующий трек предварительно загружается и начинается после окончания текущего. Перекрытия нет; точная бесшовность зависит от формата и готовности декодера.")
                 }
 
                 Section("Медиатека") {
@@ -764,12 +857,35 @@ struct ProfileView: View {
                     LabeledContent("Свои категории", value: "\(layout.custom.count)")
                 }
             }
+            .fileImporter(isPresented: $folderPicker, allowedContentTypes: [.folder]) { result in
+                let replacing = reconnectingFolder
+                reconnectingFolder = nil
+                switch result {
+                case .success(let url):
+                    Task {
+                        do { try await library.addExternalFolder(url, replacing: replacing) }
+                        catch { folderMessage = error.localizedDescription }
+                    }
+                case .failure(let error):
+                    folderMessage = error.localizedDescription
+                }
+            }
+            .alert("Папка музыки", isPresented: Binding(get: { folderMessage != nil }, set: {
+                if !$0 { folderMessage = nil }
+            })) {
+                Button("OK", role: .cancel) { folderMessage = nil }
+            } message: {
+                Text(folderMessage ?? "")
+            }
             .navigationTitle("Профиль")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") { dismiss() }
                 }
+            }
+            .onChange(of: "\(crossfade)|\(replayGain)|\(eqEnabled)|\(eqLow)|\(eqMid)|\(eqHigh)") { _, _ in
+                playbackSettingsPlayer?.invalidatePreparedAudioSettings()
             }
             .onChange(of: pickerItem) { _, item in
                 guard let item else { return }
@@ -784,4 +900,20 @@ struct ProfileView: View {
             }
         }
     }
+
+    private func eqSlider(_ title: String, value: Binding<Double>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(String(format: "%+.0f дБ", value.wrappedValue))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Slider(value: value, in: -6...6, step: 1)
+                .accessibilityLabel(title)
+                .accessibilityValue(String(format: "%+.0f дБ", value.wrappedValue))
+        }
+    }
+
 }

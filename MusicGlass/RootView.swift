@@ -7,6 +7,7 @@ struct RootView: View {
     @Environment(\.playerControl) private var player
     @State private var showNowPlaying = false
     @Namespace private var nowPlayingNS
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         TabView {
@@ -27,14 +28,14 @@ struct RootView: View {
         // Системный слот над таб-баром, мини-плеер виден всегда (в том числе «Не играет»).
         .tabViewBottomAccessory {
             if let player {
-                MiniPlayer(player: player, showNowPlaying: $showNowPlaying, zoomNS: nowPlayingNS)
+                MiniPlayer(player: player, showNowPlaying: $showNowPlaying, zoomNS: reduceMotion ? nil : nowPlayingNS)
             }
         }
         .sheet(isPresented: $showNowPlaying) {
             // Экран плеера вырастает из мини-плеера и сжимается обратно в него.
             NowPlayingScreen()
                 .presentationDragIndicator(.visible)
-                .zoomDestination("nowPlaying", in: nowPlayingNS)
+                .zoomDestination("nowPlaying", in: reduceMotion ? nil : nowPlayingNS)
         }
     }
 }
@@ -112,7 +113,7 @@ struct ArtworkView: View {
 
     var body: some View {
         ArtworkImage(image: image, corner: corner)
-            .task(id: "\(track?.id ?? "")|\(track.map { library.artworkRevision(for: $0.id) } ?? 0)") {
+            .task(id: "\(track?.id ?? "")|\(track.map { library.artworkRevision(for: $0.id) } ?? 0)|\(track?.fileModified?.timeIntervalSince1970 ?? 0)|\(track?.fileSize ?? -1)|\(ArtworkLoader.bucket(maxPixels))") {
                 guard let track else {
                     image = nil
                     return
