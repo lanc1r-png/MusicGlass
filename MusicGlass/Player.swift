@@ -179,6 +179,7 @@ final class PlayerStore: ObservableObject {
 
     private weak var library: LibraryStore?
     private var entries = PlaybackEntries<Track>()
+    private var listening = ListeningSession()
     private var intent = PlaybackIntent()
     private var pendingSeek: UUID?
     private var loadedItemURL: URL?
@@ -348,6 +349,8 @@ final class PlayerStore: ObservableObject {
     }
 
     func pause() {
+        listening.pause()
+        ListeningStatsStore.shared.flush()
         if usesAppleMusic {
             cancelAppleMusicStart()
             systemPlayer?.pause()
@@ -419,6 +422,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func seek(to seconds: Double) {
+        listening.pause()
         guard seconds.isFinite, !isLive else { return }
         if usesAppleMusic {
             guard let systemPlayer, !preparingMusic, clock.duration > 0 else { return }
@@ -693,6 +697,8 @@ final class PlayerStore: ObservableObject {
 
     /// Release every engine item before displaying or loading another track.
     private func stopCurrentItem() {
+        listening.pause()
+        ListeningStatsStore.shared.flush()
         intent.pause()
         pendingSeek = nil
         cancelStallTimer()
@@ -717,7 +723,7 @@ final class PlayerStore: ObservableObject {
                              reportMissing: Bool = true) {
         guard !usesAppleMusic else { return }
         stopCurrentItem()
-        if !retrying { retriedTrackID = nil }
+        if !retrying { retriedTrackID = nil; listening.begin() }
         artwork = nil
         liveTitle = nil
         playbackError = nil
@@ -1024,6 +1030,8 @@ final class PlayerStore: ObservableObject {
         // If still loading, keep the current track rather than crossfading into silence.
         guard let nextItem = standby.currentItem, nextItem.status == .readyToPlay,
               fade == 0 || standbyPrerolled || nextItem.isPlaybackLikelyToKeepUp else { return false }
+        listening.begin()
+        ListeningStatsStore.shared.flush()
         standbyStatusObserver = nil
         standby.cancelPendingPrerolls()
         standbyPrerolled = false
@@ -1184,6 +1192,8 @@ final class PlayerStore: ObservableObject {
             return
         }
         if repeatMode == .one {
+            listening.begin()
+            ListeningStatsStore.shared.flush()
             seek(to: 0)
             resume()
             return
@@ -1194,7 +1204,16 @@ final class PlayerStore: ObservableObject {
     }
 
     private func tick(_ seconds: Double) {
-        guard !usesAppleMusic, pendingSeek == nil, seconds.isFinite else { return }
+        guard !usesAppleMusic, pendingSeek == nil, seconds.isFinite else { listening.pause(); return }
+        if ListeningStatsStore.enabled, !isLive, let track = currentTrack,
+           intent.requested, player.timeControlStatus == .playing, !RadioID.isRadio(track) {
+            if let sample = listening.sample(trackID: track.id, uptime: ProcessInfo.processInfo.systemUptime,
+                                             duration: clock.duration) {
+                ListeningStatsStore.shared.record(id: track.id, seconds: sample.seconds, newPlay: sample.newPlay)
+            }
+        } else {
+            if !ListeningStatsStore.enabled { listening.begin() } else { listening.pause() }
+        }
         clock.currentTime = max(0, seconds)
         guard !isLive else { return }
         if abs(clock.currentTime - lastSavedPosition) >= 10 { persistQueue() }
@@ -1271,6 +1290,8 @@ final class PlayerStore: ObservableObject {
             Task { @MainActor in
                 guard let self, !self.usesAppleMusic else { return }
                 if type == .began {
+                    self.listening.pause()
+                    ListeningStatsStore.shared.flush()
                     self.intent.interruptionBegan()
                     self.cancelStallTimer()
                     self.stopFade()

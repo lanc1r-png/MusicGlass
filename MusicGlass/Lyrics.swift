@@ -13,13 +13,18 @@ struct Lyrics: Codable {
     var lines: [LyricLine]
     var synced: Bool
     var instrumental: Bool = false
+    var source: String? = nil
 }
 
 // MARK: - Загрузка (LRCLIB + теги файла)
 
 /// Тексты берутся из открытой базы lrclib.net (бесплатно, без ключа) или из тегов файла.
 enum LyricsService {
-    private static let memory = NSCache<NSString, LyricsBox>()
+    private static let memory: NSCache<NSString, LyricsBox> = {
+        let cache = NSCache<NSString, LyricsBox>()
+        cache.countLimit = 200
+        return cache
+    }()
     final class LyricsBox { let value: Lyrics?; init(_ v: Lyrics?) { value = v } }
 
     private static let dir: URL = {
@@ -37,6 +42,7 @@ enum LyricsService {
     private struct LRCLibItem: Decodable {
         let trackName: String?
         let artistName: String?
+        let albumName: String?
         let duration: Double?
         let instrumental: Bool?
         let plainLyrics: String?
@@ -44,9 +50,13 @@ enum LyricsService {
     }
 
     static func lyrics(for track: Track, localURL: URL?) async -> Lyrics? {
-        let key = track.id as NSString
+        // Local sidecar takes precedence over any cached/online match.
+        if let localURL, let sidecar = await fromSidecar(localURL) { return sidecar }
+        if let localURL, let tagged = await fromTags(localURL) { return tagged }
+        let cacheIdentity = ["v2", track.id, track.title, track.artist, track.album, String(track.duration)].joined(separator: "\u{1f}")
+        let key = cacheIdentity as NSString
         if let hit = memory.object(forKey: key) { return hit.value }
-        let file = dir.appendingPathComponent(stableFileHash(track.id) + ".json")
+        let file = dir.appendingPathComponent(stableFileHash(cacheIdentity) + ".json")
         if let data = try? Data(contentsOf: file),
            let e = try? JSONDecoder().decode(DiskEntry.self, from: data),
            e.lyrics != nil || Date().timeIntervalSince(e.date) < 86400 {
@@ -55,9 +65,7 @@ enum LyricsService {
         }
 
         var result = await fromLRCLib(track)
-        if result == nil || result?.synced == false, let localURL, let tagged = await fromTags(localURL) {
-            if result == nil { result = tagged }
-        }
+        if result != nil { result?.source = "LRCLIB" }
         if Task.isCancelled { return result }
         memory.setObject(LyricsBox(result), forKey: key)
         if let data = try? JSONEncoder().encode(DiskEntry(date: Date(), lyrics: result)) {
@@ -66,31 +74,55 @@ enum LyricsService {
         return result
     }
 
+    private static func fromSidecar(_ url: URL) async -> Lyrics? {
+        await Task.detached(priority: .utility) { () -> Lyrics? in
+            let folder = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            for ext in ["lrc", "LRC"] {
+                let sidecar = url.deletingPathExtension().appendingPathExtension(ext)
+                guard let info = try? sidecar.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                      info.isRegularFile == true, info.isSymbolicLink != true,
+                      let size = info.fileSize, size > 0, size <= 1_048_576,
+                      sidecar.resolvingSymlinksInPath().standardizedFileURL.deletingLastPathComponent() == folder,
+                      let data = try? Data(contentsOf: sidecar), data.count <= 1_048_576,
+                      let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else { continue }
+                if var lyrics = parseLRC(text) {
+                    lyrics.source = "Локальный LRC"
+                    return lyrics
+                }
+            }
+            return nil
+        }.value
+    }
+
     private static func fromTags(_ url: URL) async -> Lyrics? {
         let asset = AVURLAsset(url: url)
         guard let text = try? await asset.load(.lyrics), !text.isEmpty else { return nil }
-        return plain(text)
+        var result = parseLRC(text) ?? plain(text)
+        result.source = "Теги файла"
+        return result
     }
 
     private static func fromLRCLib(_ track: Track) async -> Lyrics? {
         let title = track.title
         let artist = track.artist == "Неизвестный артист" ? "" : track.artist
+        // A file with no known artist cannot be reliably matched.
+        guard !artist.isEmpty, !MusicOrganization.normalized(title).isEmpty else { return nil }
         // Сначала точный запрос, потом поиск.
-        if !artist.isEmpty, track.duration > 0 {
+        if !artist.isEmpty, track.duration.isFinite, track.duration > 0, track.duration < Double(Int.max) {
             var c = URLComponents(string: "https://lrclib.net/api/get")!
             c.queryItems = [
                 URLQueryItem(name: "track_name", value: title),
                 URLQueryItem(name: "artist_name", value: artist),
                 URLQueryItem(name: "duration", value: "\(Int(track.duration.rounded()))")
             ]
-            if let item: LRCLibItem = await fetch(c.url), let l = make(item) { return l }
+            if let item: LRCLibItem = await fetch(c.url), matches(item, track), let l = make(item) { return l }
         }
         var c = URLComponents(string: "https://lrclib.net/api/search")!
         c.queryItems = [URLQueryItem(name: "track_name", value: title)]
         if !artist.isEmpty { c.queryItems?.append(URLQueryItem(name: "artist_name", value: artist)) }
         guard let list: [LRCLibItem] = await fetch(c.url), !list.isEmpty else { return nil }
         // Предпочитаем с таймингами и близкой длительностью.
-        let ranked = list.sorted { a, b in
+        let ranked = list.filter { matches($0, track) }.sorted { a, b in
             score(a, track) > score(b, track)
         }
         for item in ranked.prefix(3) {
@@ -99,9 +131,15 @@ enum LyricsService {
         return nil
     }
 
+    private static func matches(_ item: LRCLibItem, _ track: Track) -> Bool {
+        MusicOrganization.lyricMatches(title: track.title, artist: track.artist, duration: track.duration,
+                                       candidateTitle: item.trackName, candidateArtist: item.artistName, candidateDuration: item.duration)
+    }
+
     private static func score(_ i: LRCLibItem, _ t: Track) -> Double {
         var s = 0.0
         if i.syncedLyrics?.isEmpty == false { s += 10 }
+        if let album = i.albumName, MusicOrganization.normalized(album) == MusicOrganization.normalized(t.album) { s += 20 }
         if let d = i.duration, t.duration > 0 { s -= min(abs(d - t.duration), 30) / 3 }
         return s
     }
@@ -132,24 +170,9 @@ enum LyricsService {
 
     /// Разбор формата LRC: «[01:23.45] строка».
     static func parseLRC(_ text: String) -> Lyrics? {
-        var out: [(Double, String)] = []
-        for raw in text.components(separatedBy: .newlines) {
-            var rest = Substring(raw)
-            var times: [Double] = []
-            while rest.hasPrefix("["), let close = rest.firstIndex(of: "]") {
-                let tag = rest[rest.index(after: rest.startIndex)..<close]
-                let parts = tag.split(separator: ":")
-                if parts.count == 2, let m = Double(parts[0]), let sec = Double(parts[1]) {
-                    times.append(m * 60 + sec)
-                }
-                rest = rest[rest.index(after: close)...]
-            }
-            let line = rest.trimmingCharacters(in: .whitespaces)
-            for t in times { out.append((t, line)) }
-        }
+        let out = LocalLRC.parse(text)
         guard !out.isEmpty else { return nil }
-        out.sort { $0.0 < $1.0 }
-        let lines = out.enumerated().map { LyricLine(id: $0.offset, time: $0.element.0, text: $0.element.1) }
+        let lines = out.enumerated().map { LyricLine(id: $0.offset, time: $0.element.time, text: $0.element.text) }
         return Lyrics(lines: lines, synced: true)
     }
 }
@@ -224,7 +247,7 @@ struct LyricsPanel: View {
                         lineView(line, index: idx, current: current, synced: l.synced)
                             .id(line.id)
                     }
-                    Text("Тексты: LRCLIB")
+                    Text("Тексты: \(l.source ?? "LRCLIB")")
                         .font(.caption)
                         .foregroundStyle(fg.opacity(0.4))
                         .padding(.top, 12)

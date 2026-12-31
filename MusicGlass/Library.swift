@@ -15,6 +15,10 @@ struct Track: Identifiable, Codable, Hashable {
     var fileIdentity: String? = nil
     var fileModified: Date? = nil
     var fileSize: Int? = nil
+    var albumArtist: String? = nil
+    var discNumber: Int? = nil
+    var trackNumber: Int? = nil
+    var organizationVersion: Int? = nil
 }
 
 /// Короткий стабильный хэш строки для имён файлов кэша (FNV-1a).
@@ -111,7 +115,7 @@ enum LibraryScanner {
             used.insert(id)
             if let old, old.relativePath == entry.rel, old.fileIdentity == entry.identity,
                let modified = entry.modified, let size = entry.size,
-               old.fileModified == modified, old.fileSize == size {
+               old.fileModified == modified, old.fileSize == size, old.organizationVersion == 1 {
                 out.append(old)
             } else {
                 fresh.append((id, entry.rel, entry.file, entry.identity, entry.modified, entry.size, old))
@@ -155,10 +159,18 @@ enum LibraryScanner {
         let title: String
         let artist: String
         let album: String
+        var albumArtist = old?.albumArtist
+        var discNumber = old?.discNumber
+        var trackNumber = old?.trackNumber
         if let items = metadata {
             title = await text(.commonIdentifierTitle, in: items) ?? file.deletingPathExtension().lastPathComponent
             artist = await text(.commonIdentifierArtist, in: items) ?? "Неизвестный артист"
             album = await text(.commonIdentifierAlbumName, in: items) ?? "Неизвестный альбом"
+            // Some formats expose album artist and sequence only in format-specific metadata.
+            let detailed = items + ((try? await asset.load(.metadata)) ?? [])
+            albumArtist = await taggedText(["tpe2", "aart", "albumartist", "album artist", "band"], in: detailed)
+            discNumber = MusicOrganization.positiveNumber(await taggedText(["tpos", "disk", "discnumber", "disc number", "partofaset"], in: detailed))
+            trackNumber = MusicOrganization.positiveNumber(await taggedText(["trck", "trkn", "tracknumber", "track number"], in: detailed))
         } else {
             title = old?.title ?? file.deletingPathExtension().lastPathComponent
             artist = old?.artist ?? "Неизвестный артист"
@@ -166,7 +178,29 @@ enum LibraryScanner {
         }
         return Track(id: id, folderID: folderID, relativePath: rel,
                      title: title, artist: artist, album: album, duration: seconds,
-                     fileIdentity: identity, fileModified: metadata == nil ? nil : modified, fileSize: size)
+                     fileIdentity: identity, fileModified: metadata == nil ? nil : modified, fileSize: size,
+                     albumArtist: albumArtist, discNumber: discNumber, trackNumber: trackNumber,
+                     organizationVersion: metadata == nil ? nil : 1)
+    }
+
+    private static func taggedText(_ names: Set<String>, in items: [AVMetadataItem]) async -> String? {
+        for item in items {
+            let key = (item.key as? String)?.lowercased() ?? ""
+            let identifier = item.identifier?.rawValue.lowercased() ?? ""
+            let suffix = identifier.split(separator: "/").last.map(String.init) ?? ""
+            guard names.contains(key) || names.contains(suffix) else { continue }
+            if let value = try? await item.load(.stringValue) {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+            if let number = try? await item.load(.numberValue) { return number.stringValue }
+            // iTunes disk/trkn atom uses 2 reserved bytes followed by a big-endian index.
+            if ["disk", "trkn"].contains(suffix) || ["disk", "trkn"].contains(key),
+               let data = try? await item.load(.dataValue), data.count >= 4 {
+                return String(Int(data[data.startIndex + 2]) * 256 + Int(data[data.startIndex + 3]))
+            }
+        }
+        return nil
     }
 
     private static func text(_ id: AVMetadataIdentifier, in items: [AVMetadataItem]) async -> String? {
@@ -324,9 +358,11 @@ final class LibraryStore: ObservableObject {
         didSet {
             byID = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             trackIDs = Set(byID.keys)
+            trackRevision &+= 1
             scheduleRebuild()
         }
     }
+    @Published private(set) var trackRevision = 0
     @Published private(set) var albums: [Album] = []
     @Published private(set) var artists: [Artist] = []
     /// Показывается только при первом сканировании или когда пользователь сам нажал «Обновить».
@@ -590,23 +626,21 @@ final class LibraryStore: ObservableObject {
         let byID = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var buckets: [String: [Track]] = [:]
         for t in tracks {
-            let key: String
-            if t.relativePath.isEmpty {
-                key = t.album + "|files"
-            } else {
-                let dir = (t.relativePath as NSString).deletingLastPathComponent
-                key = t.album + "|" + t.folderID + "/" + dir
-            }
+            let key = MusicOrganization.albumKey(title: t.album, albumArtist: t.albumArtist, artist: t.artist,
+                                                 folderID: t.folderID, relativePath: t.relativePath)
             buckets[key, default: []].append(t)
         }
         let albums = buckets.map { key, group -> Album in
             let sorted = group.sorted {
-                let a = $0.relativePath.isEmpty ? $0.title : $0.relativePath
-                let b = $1.relativePath.isEmpty ? $1.title : $1.relativePath
-                return a.localizedStandardCompare(b) == .orderedAscending
+                let a = MusicOrganization.trackOrder(disc: $0.discNumber, track: $0.trackNumber, relativePath: $0.relativePath)
+                let b = MusicOrganization.trackOrder(disc: $1.discNumber, track: $1.trackNumber, relativePath: $1.relativePath)
+                if a.0 != b.0 { return a.0 < b.0 }
+                if a.1 != b.1 { return a.1 < b.1 }
+                return a.2.localizedStandardCompare(b.2) == .orderedAscending
             }
             let names = Set(sorted.map { $0.artist })
-            let artist = names.count == 1 ? sorted[0].artist : "Разные исполнители"
+            let albumArtists = Set(sorted.compactMap(\.albumArtist))
+            let artist = albumArtists.count == 1 ? albumArtists.first! : (names.count == 1 ? sorted[0].artist : "Разные исполнители")
             return Album(id: key, title: sorted[0].album, artist: artist, tracks: sorted)
         }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
 

@@ -21,6 +21,8 @@ jobs:
           "${RUNNER_TEMP}/playback-model-tests"
           swiftc MusicGlass/ID3Writer.swift Tests/ID3SafetyTests.swift -o "${RUNNER_TEMP}/id3-safety-tests"
           "${RUNNER_TEMP}/id3-safety-tests"
+          swiftc MusicGlass/MusicOrganization.swift Tests/OrganizationTests.swift -o "${RUNNER_TEMP}/organization-tests"
+          "${RUNNER_TEMP}/organization-tests"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project

@@ -27,6 +27,7 @@ struct MusicGlassApp: App {
                         Task { await library.rescan() }
                     } else {
                         player.persistQueue()
+                        ListeningStatsStore.shared.flush()
                     }
                 }
         }

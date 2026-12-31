@@ -37,6 +37,7 @@ struct LibraryView: View {
     @EnvironmentObject var library: LibraryStore
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var layout = LibraryLayout.shared
+    @ObservedObject private var stats = ListeningStatsStore.shared
     @AppStorage("profileName") private var profileName = ""
 
     @State private var recent: [Album] = []
@@ -244,6 +245,8 @@ struct LibraryView: View {
         case "artists": ArtistsView()
         case "albums": AlbumsView()
         case "songs": SongsView(title: "Песни", tracks: library.tracks, indexed: true)
+        case "playlists": PlaylistsView()
+        case "history": ListeningHistoryView()
         default: CustomCategoryView(categoryID: item.id)
         }
     }
@@ -254,7 +257,10 @@ struct LibraryView: View {
         case "artists": return "\(library.artists.count)"
         case "albums": return "\(library.albums.count)"
         case "songs": return "\(library.tracks.count)"
+        case "playlists": return "\(layout.custom.count)"
+        case "history": return "\(PlaylistRule.recent.tracks(in: library, stats: stats, favorites: favorites).count)"
         default:
+            if let rule = item.smartRule { return "\(rule.tracks(in: library, stats: stats, favorites: favorites).count)" }
             return "\(item.trackIDs.filter { library.trackIDs.contains($0) }.count)"
         }
     }
@@ -397,15 +403,18 @@ struct RecentAlbumCard: View {
 
 struct CustomCategoryView: View {
     @EnvironmentObject var library: LibraryStore
+    @ObservedObject private var stats = ListeningStatsStore.shared
     @Environment(\.playerControl) private var player
     @ObservedObject private var layout = LibraryLayout.shared
     let categoryID: String
     @State private var showEditor = false
+    @ObservedObject private var favorites = FavoritesStore.shared
 
     private var category: LibraryCategory? { layout.category(categoryID) }
 
     private var tracks: [Track] {
         guard let c = category else { return [] }
+        if let rule = c.smartRule { return rule.tracks(in: library, stats: stats, favorites: favorites) }
         return c.trackIDs.compactMap { library.byID[$0] }
     }
 
@@ -416,7 +425,7 @@ struct CustomCategoryView: View {
                 ContentUnavailableView(
                     category?.title ?? "Категория",
                     systemImage: category?.icon ?? "music.note",
-                    description: Text("Добавляйте песни через «⋯» → «Добавить в категорию» или долгим нажатием на альбом.")
+                    description: Text(category?.smartRule == nil ? "Добавляйте песни через «⋯» → «Добавить в категорию» или долгим нажатием на альбом." : "Подборка заполнится автоматически, когда появятся подходящие песни.")
                 )
             } else {
                 List {
@@ -429,9 +438,12 @@ struct CustomCategoryView: View {
                                 player?.play(list, startAt: index)
                             }
                     }
-                    .onDelete { offsets in
+                    .onDelete(perform: category?.smartRule == nil ? { offsets in
                         layout.remove(offsets.map { list[$0].id }, from: categoryID)
-                    }
+                    } : nil)
+                    .onMove(perform: category?.smartRule == nil ? { from, to in
+                        layout.moveTracks(categoryID, visibleIDs: list.map(\.id), from: from, to: to)
+                    } : nil)
                 }
                 .listStyle(.plain)
                 .scrollEdgeEffectStyle(.soft, for: .all)
@@ -441,7 +453,8 @@ struct CustomCategoryView: View {
         .navigationTitle(category?.title ?? "")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if category?.smartRule == nil { EditButton() }
                 Button {
                     showEditor = true
                 } label: {
@@ -463,12 +476,14 @@ struct CategoryEditorView: View {
     @State private var title: String
     @State private var icon: String
     @State private var colorName: String
+    @State private var rule: PlaylistRule?
 
     init(existing: LibraryCategory?) {
         self.existing = existing
         _title = State(initialValue: existing?.title ?? "")
         _icon = State(initialValue: existing?.icon ?? "heart.fill")
         _colorName = State(initialValue: existing?.colorName ?? "pink")
+        _rule = State(initialValue: existing?.smartRule)
     }
 
     private var color: Color { CategoryPalette.color(colorName) }
@@ -498,6 +513,15 @@ struct CategoryEditorView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
+                }
+
+                if existing == nil {
+                    Section("Тип плейлиста") {
+                        Picker("Подборка", selection: $rule) {
+                            Text("Ручная").tag(Optional<PlaylistRule>.none)
+                            ForEach(PlaylistRule.allCases) { value in Text(value.title).tag(Optional(value)) }
+                        }
+                    }
                 }
 
                 Section("Цвет") {
@@ -550,7 +574,7 @@ struct CategoryEditorView: View {
                         if let existing {
                             LibraryLayout.shared.update(existing.id, title: trimmed, icon: icon, colorName: colorName)
                         } else {
-                            LibraryLayout.shared.create(title: trimmed, icon: icon, colorName: colorName)
+                            LibraryLayout.shared.create(title: trimmed, icon: icon, colorName: colorName, rule: rule)
                         }
                         dismiss()
                     }
