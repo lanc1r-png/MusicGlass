@@ -1,5 +1,6 @@
 import SwiftUI
 import PhotosUI
+import UniformTypeIdentifiers
 import UIKit
 
 // MARK: - Строка категории в стиле Apple Music
@@ -649,6 +650,9 @@ struct ProfileView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var pickerItem: PhotosPickerItem?
     @State private var loadingPhoto = false
+    @State private var folderPicker = false
+    @State private var reconnectingFolder: ExternalMusicFolder?
+    @State private var folderMessage: String?
     @AppStorage(PlaybackSettings.crossfadeKey) private var crossfade: Double = 0
 
     private var filesAppURL: URL? {
@@ -712,6 +716,41 @@ struct ProfileView: View {
                             Label("Открыть папку «Музыка»", systemImage: "folder")
                         }
                     }
+                    Label("Родная папка Opal · всегда включена", systemImage: "checkmark.circle")
+                        .foregroundStyle(.secondary)
+                    ForEach(library.externalFolders) { folder in
+                        HStack {
+                            Label(folder.name, systemImage: library.externalFolderAvailable(folder) ? "folder" : "exclamationmark.triangle")
+                            Spacer()
+                            Button {
+                                reconnectingFolder = folder
+                                folderPicker = true
+                            } label: {
+                                Image(systemName: "arrow.clockwise.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Подключить папку снова")
+                            Button(role: .destructive) {
+                                Task {
+                                    do { try await library.removeExternalFolder(folder) }
+                                    catch { folderMessage = error.localizedDescription }
+                                }
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Отключить папку \(folder.name)")
+                        }
+                    }
+                    Button {
+                        reconnectingFolder = nil
+                        folderPicker = true
+                    } label: {
+                        Label("Добавить внешнюю папку", systemImage: "folder.badge.plus")
+                    }
+                    if let warning = library.scanWarning {
+                        Text(warning).font(.footnote).foregroundStyle(.secondary)
+                    }
                     Button {
                         Task { await library.rescan(userInitiated: true) }
                     } label: {
@@ -728,7 +767,7 @@ struct ProfileView: View {
                 } header: {
                     Text("Музыка")
                 } footer: {
-                    Text("Кладите аудиофайлы или целые папки в «Файлы» → «На iPhone» → «Opal» → «Музыка». Файлы читаются на месте и никуда не копируются, медиатека обновляется сама при каждом открытии приложения.")
+                    Text("Родная папка всегда входит в медиатеку. Можно добавить папки из «Файлов» и iCloud Drive. Внешние файлы читаются на месте и не изменяются; отключение папки не удаляет файлы. Перед редактированием MP3 оригинал сохраняется в папке «Резервные копии тегов».")
                 }
 
                 Section {
@@ -763,6 +802,26 @@ struct ProfileView: View {
                     LabeledContent("В избранном", value: "\(favorites.ids.intersection(library.trackIDs).count)")
                     LabeledContent("Свои категории", value: "\(layout.custom.count)")
                 }
+            }
+            .fileImporter(isPresented: $folderPicker, allowedContentTypes: [.folder]) { result in
+                let replacing = reconnectingFolder
+                reconnectingFolder = nil
+                switch result {
+                case .success(let url):
+                    Task {
+                        do { try await library.addExternalFolder(url, replacing: replacing) }
+                        catch { folderMessage = error.localizedDescription }
+                    }
+                case .failure(let error):
+                    folderMessage = error.localizedDescription
+                }
+            }
+            .alert("Папка музыки", isPresented: Binding(get: { folderMessage != nil }, set: {
+                if !$0 { folderMessage = nil }
+            })) {
+                Button("OK", role: .cancel) { folderMessage = nil }
+            } message: {
+                Text(folderMessage ?? "")
             }
             .navigationTitle("Профиль")
             .navigationBarTitleDisplayMode(.inline)

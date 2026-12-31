@@ -273,8 +273,8 @@ struct TagEditorView: View {
     }
 
     private func save() async {
-        guard let url = library.url(for: track) else {
-            message = "Файл недоступен."
+        guard let url = library.writableURL(for: track) else {
+            message = "Редактирование доступно для файлов в родной папке Opal. Внешние файлы не изменяются."
             return
         }
         isSaving = true

@@ -12,6 +12,9 @@ struct Track: Identifiable, Codable, Hashable {
     var artist: String
     var album: String
     var duration: Double
+    var fileIdentity: String? = nil
+    var fileModified: Date? = nil
+    var fileSize: Int? = nil
 }
 
 /// Короткий стабильный хэш строки для имён файлов кэша (FNV-1a).
@@ -42,54 +45,95 @@ struct Artist: Identifiable, Hashable {
 enum LibraryScanner {
     static let extensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "aif", "aiff", "caf"]
 
-    static func listFiles(in root: URL) -> [URL] {
-        var result: [URL] = []
-        guard let en = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-        for case let url as URL in en {
-            if extensions.contains(url.pathExtension.lowercased()) {
-                result.append(url)
-            }
-        }
-        return result
-    }
+    private static let resourceKeys: Set<URLResourceKey> = [
+        .isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey,
+        .contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey
+    ]
 
-    static func scan(folderID: String, root: URL, existing: [String: Track]) async -> [Track] {
-        let files = listFiles(in: root)
-        let rootPath = root.standardizedFileURL.path
+    /// nil means the provider could not be enumerated reliably; keep its last known index.
+    static func scan(folderID: String, root: URL, existing: [Track]) async -> [Track]? {
+        let fm = FileManager.default
+        let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
+        var failed = false
+        guard let en = fm.enumerator(at: root,
+                                    includingPropertiesForKeys: Array(resourceKeys),
+                                    options: [.skipsHiddenFiles],
+                                    errorHandler: { _, _ in failed = true; return false }) else { return nil }
+        var entries: [(rel: String, file: URL, identity: String?, modified: Date?, size: Int?)] = []
+        for case let url as URL in en {
+            guard let values = try? url.resourceValues(forKeys: resourceKeys) else {
+                failed = true
+                continue
+            }
+            if (folderID == "local" && url.standardizedFileURL.path == root.standardizedFileURL.appendingPathComponent("Резервные копии тегов").path) || values.isSymbolicLink == true {
+                en.skipDescendants()
+                continue
+            }
+            guard values.isRegularFile == true, extensions.contains(url.pathExtension.lowercased()) else { continue }
+            let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+            guard path.hasPrefix(rootPath + "/") else { continue }
+            let rel = String(path.dropFirst(rootPath.count + 1))
+            let identity: String?
+            if let value = values.fileResourceIdentifier as? Data {
+                identity = "data:" + value.base64EncodedString()
+            } else if let value = values.fileResourceIdentifier as? NSNumber {
+                identity = "number:" + value.stringValue
+            } else if let value = values.fileResourceIdentifier as? String {
+                identity = "string:" + value
+            } else {
+                identity = nil
+            }
+            entries.append((rel, url, identity, values.contentModificationDate, values.fileSize))
+        }
+        guard !failed else { return nil }
+
+        let oldByPath = Dictionary(existing.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+        let oldByResource = Dictionary(grouping: existing.filter { $0.fileIdentity != nil }, by: { $0.fileIdentity! })
+        let resourceCounts = Dictionary(grouping: entries.compactMap { $0.identity }, by: { $0 }).mapValues(\.count)
+        let currentPaths = Dictionary(entries.map { ($0.rel, $0.identity) }, uniquingKeysWith: { first, _ in first })
+        var used = Set<String>()
         var out: [Track] = []
-        var fresh: [(id: String, rel: String, file: URL)] = []
-        for file in files {
-            var rel = file.standardizedFileURL.path
-            if rel.hasPrefix(rootPath) { rel.removeFirst(rootPath.count) }
-            while rel.hasPrefix("/") { rel.removeFirst() }
-            let id = folderID + "/" + rel
-            if let old = existing[id] {
+        var fresh: [(id: String, rel: String, file: URL, identity: String?, modified: Date?, size: Int?, old: Track?)] = []
+
+        for entry in entries {
+            var old: Track?
+            if let same = oldByPath[entry.rel], !used.contains(same.id),
+               same.fileIdentity == nil || entry.identity == nil || same.fileIdentity == entry.identity || same.fileIdentity.flatMap({ resourceCounts[$0] }) == nil {
+                old = same
+            } else if let identity = entry.identity, resourceCounts[identity] == 1,
+                      let candidates = oldByResource[identity], candidates.count == 1,
+                      let candidate = candidates.first, (currentPaths[candidate.relativePath] ?? nil) != candidate.fileIdentity,
+                      !used.contains(candidate.id) {
+                // A unique resource ID at a moved path preserves the favorite/playlist ID.
+                old = candidate
+            }
+            let id = old?.id ?? (folderID + "/" + UUID().uuidString)
+            used.insert(id)
+            if let old, old.relativePath == entry.rel, old.fileIdentity == entry.identity,
+               let modified = entry.modified, let size = entry.size,
+               old.fileModified == modified, old.fileSize == size {
                 out.append(old)
             } else {
-                fresh.append((id, rel, file))
+                fresh.append((id, entry.rel, entry.file, entry.identity, entry.modified, entry.size, old))
             }
         }
-        guard !fresh.isEmpty else { return out }
 
-        // Новые файлы читаем параллельно, но не больше 6 одновременно.
         let read = await withTaskGroup(of: Track.self, returning: [Track].self) { group in
             var result: [Track] = []
             var next = 0
             while next < min(6, fresh.count) {
                 let f = fresh[next]
                 next += 1
-                group.addTask { await readTrack(id: f.id, folderID: folderID, rel: f.rel, file: f.file) }
+                group.addTask { await readTrack(id: f.id, folderID: folderID, rel: f.rel, file: f.file,
+                                               identity: f.identity, modified: f.modified, size: f.size, old: f.old) }
             }
             while let t = await group.next() {
                 result.append(t)
                 if next < fresh.count {
                     let f = fresh[next]
                     next += 1
-                    group.addTask { await readTrack(id: f.id, folderID: folderID, rel: f.rel, file: f.file) }
+                    group.addTask { await readTrack(id: f.id, folderID: folderID, rel: f.rel, file: f.file,
+                                                   identity: f.identity, modified: f.modified, size: f.size, old: f.old) }
                 }
             }
             return result
@@ -98,19 +142,31 @@ enum LibraryScanner {
         return out
     }
 
-    private static func readTrack(id: String, folderID: String, rel: String, file: URL) async -> Track {
+    private static func readTrack(id: String, folderID: String, rel: String, file: URL,
+                                  identity: String?, modified: Date?, size: Int?, old: Track?) async -> Track {
         let asset = AVURLAsset(url: file)
-        let items = (try? await asset.load(.commonMetadata)) ?? []
-        var seconds: Double = 0
+        let metadata = try? await asset.load(.commonMetadata)
+        var seconds = old?.duration ?? 0
         if let d = try? await asset.load(.duration) {
             let s = CMTimeGetSeconds(d)
             if s.isFinite { seconds = s }
         }
-        let title = await text(.commonIdentifierTitle, in: items) ?? file.deletingPathExtension().lastPathComponent
-        let artist = await text(.commonIdentifierArtist, in: items) ?? "Неизвестный артист"
-        let album = await text(.commonIdentifierAlbumName, in: items) ?? "Неизвестный альбом"
+        // Keep the last metadata for files temporarily unavailable (iCloud/provider).
+        let title: String
+        let artist: String
+        let album: String
+        if let items = metadata {
+            title = await text(.commonIdentifierTitle, in: items) ?? file.deletingPathExtension().lastPathComponent
+            artist = await text(.commonIdentifierArtist, in: items) ?? "Неизвестный артист"
+            album = await text(.commonIdentifierAlbumName, in: items) ?? "Неизвестный альбом"
+        } else {
+            title = old?.title ?? file.deletingPathExtension().lastPathComponent
+            artist = old?.artist ?? "Неизвестный артист"
+            album = old?.album ?? "Неизвестный альбом"
+        }
         return Track(id: id, folderID: folderID, relativePath: rel,
-                     title: title, artist: artist, album: album, duration: seconds)
+                     title: title, artist: artist, album: album, duration: seconds,
+                     fileIdentity: identity, fileModified: metadata == nil ? nil : modified, fileSize: size)
     }
 
     private static func text(_ id: AVMetadataIdentifier, in items: [AVMetadataItem]) async -> String? {
@@ -206,7 +262,8 @@ final class ArtworkLoader: @unchecked Sendable {
         // Дата изменения файла входит в ключ на диске: после правки тегов обложка обновится сама.
         let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
             .contentModificationDate?.timeIntervalSince1970 ?? 0
-        let name = stableFileHash("\(track.id)|\(bucket)|\(Int(modified))")
+        let length = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
+        let name = stableFileHash("\(track.id)|\(bucket)|\(modified.bitPattern)|\(length)")
         let file = diskDir.appendingPathComponent(name + ".jpg")
         let noArt = diskDir.appendingPathComponent(name + ".none")
         if let data = try? Data(contentsOf: file), let img = UIImage(data: data) {
@@ -242,12 +299,33 @@ final class ArtworkLoader: @unchecked Sendable {
     }
 }
 
+struct ExternalMusicFolder: Identifiable, Codable, Hashable {
+    let id: String
+    let name: String
+    var bookmark: Data
+}
+
+enum ExternalFolderError: LocalizedError {
+    case unavailable, duplicate, configuration
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "Папка недоступна. Выберите папку в приложении «Файлы»."
+        case .duplicate: return "Эта папка уже входит в медиатеку."
+        case .configuration: return "Не удалось прочитать сохранённые внешние папки. Настройки не изменены."
+        }
+    }
+}
+
 // MARK: - Хранилище библиотеки
 
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published private(set) var tracks: [Track] = [] {
-        didSet { scheduleRebuild() }
+        didSet {
+            byID = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            trackIDs = Set(byID.keys)
+            scheduleRebuild()
+        }
     }
     @Published private(set) var albums: [Album] = []
     @Published private(set) var artists: [Artist] = []
@@ -265,6 +343,13 @@ final class LibraryStore: ObservableObject {
     static let localID = "local"
     private let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     private var scanning = false
+    private var scanAgain = false
+    private var sourcesGeneration = 0
+    @Published private(set) var scanWarning: String?
+    @Published private(set) var externalFolders: [ExternalMusicFolder] = []
+    private var activeRoots: [String: URL] = [:]
+    private var foldersFile: URL { supportDir.appendingPathComponent("music-folders.json") }
+    private var folderConfigurationReadable = true
     private var groupGeneration = 0
 
     /// Папка «Музыка» в «Файлах».
@@ -281,6 +366,18 @@ final class LibraryStore: ObservableObject {
     private var tracksFile: URL { supportDir.appendingPathComponent("tracks.json") }
 
     init() {
+        if FileManager.default.fileExists(atPath: foldersFile.path) {
+            do {
+                let saved = try JSONDecoder().decode([ExternalMusicFolder].self, from: Data(contentsOf: foldersFile))
+                guard Set(saved.map(\.id)).count == saved.count,
+                      !saved.contains(where: { $0.id == Self.localID }) else { throw ExternalFolderError.configuration }
+                externalFolders = saved
+                restoreExternalRoots()
+            } catch {
+                folderConfigurationReadable = false
+                scanWarning = "Не удалось прочитать сохранённые внешние папки. Настройки не изменены."
+            }
+        }
         // Сохранённая медиатека читается не на главном потоке, затем идёт сканирование.
         isScanning = true
         let file = tracksFile
@@ -290,23 +387,114 @@ final class LibraryStore: ObservableObject {
                       let t = try? JSONDecoder().decode([Track].self, from: data) else { return [] }
                 return t
             }.value
-            if self.tracks.isEmpty, !saved.isEmpty { self.tracks = saved }
+            if self.tracks.isEmpty, !saved.isEmpty {
+                let allowed = Set(self.externalFolders.map(\.id)).union([Self.localID])
+                self.tracks = saved.filter { allowed.contains($0.folderID) }
+            }
             await self.rescan()
         }
     }
 
     func url(for track: Track) -> URL? {
+        // Always prefer the current index path after a rename. Reject paths outside the authorized source.
+        let current = byID[track.id] ?? tracks.first(where: { $0.id == track.id }) ?? track
+        let source = current.folderID == Self.localID ? root : activeRoots[current.folderID]
+        guard let source, !current.relativePath.isEmpty else { return nil }
+        let base = source.standardizedFileURL.resolvingSymlinksInPath()
+        let file = source.appendingPathComponent(current.relativePath)
+        let resolved = file.standardizedFileURL.resolvingSymlinksInPath()
+        guard resolved.path.hasPrefix(base.path + "/"),
+              FileManager.default.fileExists(atPath: file.path) else { return nil }
+        return file
+    }
+
+    /// The external folder is indexed and played in-place, but never modified.
+    func writableURL(for track: Track) -> URL? {
         guard track.folderID == Self.localID else { return nil }
-        return track.relativePath.isEmpty ? root : root.appendingPathComponent(track.relativePath)
+        return url(for: track)
+    }
+
+    func externalFolderAvailable(_ folder: ExternalMusicFolder) -> Bool {
+        activeRoots[folder.id] != nil
+    }
+
+    func addExternalFolder(_ url: URL, replacing: ExternalMusicFolder? = nil) async throws {
+        guard url.startAccessingSecurityScopedResource() else { throw ExternalFolderError.unavailable }
+        var retained = false
+        defer { if !retained { url.stopAccessingSecurityScopedResource() } }
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let local = root.standardizedFileURL.resolvingSymlinksInPath().path
+        func overlaps(_ a: String, _ b: String) -> Bool {
+            a == b || a.hasPrefix(b + "/") || b.hasPrefix(a + "/")
+        }
+        guard !overlaps(path, local), !activeRoots.contains(where: {
+            $0.key != replacing?.id && overlaps(path, $0.value.standardizedFileURL.resolvingSymlinksInPath().path)
+        }) else { throw ExternalFolderError.duplicate }
+        let values = try url.resourceValues(forKeys: [.isDirectoryKey])
+        guard values.isDirectory == true else { throw ExternalFolderError.unavailable }
+        let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        let folder = ExternalMusicFolder(id: replacing?.id ?? UUID().uuidString, name: url.lastPathComponent, bookmark: bookmark)
+        var updated = externalFolders
+        if let replacing {
+            guard let index = updated.firstIndex(where: { $0.id == replacing.id }) else { throw ExternalFolderError.unavailable }
+            updated[index] = folder
+        } else {
+            updated.append(folder)
+        }
+        try saveFolders(updated)
+        externalFolders = updated
+        activeRoots.removeValue(forKey: folder.id)?.stopAccessingSecurityScopedResource()
+        activeRoots[folder.id] = url
+        retained = true
+        sourcesGeneration += 1
+        await rescan(userInitiated: true)
+    }
+
+    func removeExternalFolder(_ folder: ExternalMusicFolder) async throws {
+        let updated = externalFolders.filter { $0.id != folder.id }
+        try saveFolders(updated)
+        externalFolders = updated
+        activeRoots.removeValue(forKey: folder.id)?.stopAccessingSecurityScopedResource()
+        sourcesGeneration += 1
+        tracks.removeAll { $0.folderID == folder.id }
+        saveTracks()
+        await rescan(userInitiated: true)
+    }
+
+    private func restoreExternalRoots() {
+        for folder in externalFolders where activeRoots[folder.id] == nil {
+            var stale = false
+            guard let url = try? URL(resolvingBookmarkData: folder.bookmark, options: .withoutUI,
+                                     relativeTo: nil, bookmarkDataIsStale: &stale),
+                  url.startAccessingSecurityScopedResource() else { continue }
+            activeRoots[folder.id] = url
+            if stale, let newBookmark = try? url.bookmarkData(options: .minimalBookmark,
+                                                             includingResourceValuesForKeys: nil, relativeTo: nil),
+               let index = externalFolders.firstIndex(where: { $0.id == folder.id }) {
+                var updated = externalFolders
+                updated[index].bookmark = newBookmark
+                if (try? saveFolders(updated)) != nil { externalFolders = updated }
+            }
+        }
+    }
+
+    private func saveFolders(_ folders: [ExternalMusicFolder]) throws {
+        guard folderConfigurationReadable else { throw ExternalFolderError.configuration }
+        try JSONEncoder().encode(folders).write(to: foldersFile, options: .atomic)
     }
 
     /// Применяет новые данные к треку после записи тегов в файл.
     func applyMetadata(trackID: String, title: String, artist: String, album: String) {
+        sourcesGeneration += 1
+        if scanning { scanAgain = true }
         guard let i = tracks.firstIndex(where: { $0.id == trackID }) else { return }
         var t = tracks[i]
         if !title.isEmpty { t.title = title }
         if !artist.isEmpty { t.artist = artist }
         if !album.isEmpty { t.album = album }
+        // Re-read tags next time (including external edits) and discard stale scan results.
+        t.fileModified = nil
+        t.fileIdentity = nil
         tracks[i] = t
         ArtworkLoader.shared.invalidate(trackID: trackID)
         artworkRevisions[trackID, default: 0] += 1
@@ -317,23 +505,57 @@ final class LibraryStore: ObservableObject {
 
     /// Пересканирует папки. Если ничего не изменилось, экраны не перерисовываются.
     func rescan(userInitiated: Bool = false) async {
-        guard !scanning else { return }
+        guard !scanning else { scanAgain = true; return }
         scanning = true
         let showProgress = userInitiated || tracks.isEmpty
         if showProgress { isScanning = true }
         defer {
             scanning = false
             if isScanning { isScanning = false }
+            if scanAgain {
+                scanAgain = false
+                Task { await self.rescan() }
+            }
         }
 
-        let existing = byID.isEmpty
-            ? Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            : byID
-        let found = await LibraryScanner.scan(folderID: Self.localID, root: root, existing: existing)
+        restoreExternalRoots()
+        let generation = sourcesGeneration
+        let previous = Dictionary(grouping: tracks, by: \.folderID)
+        let roots = [(Self.localID, root)] + externalFolders.compactMap { folder in
+            activeRoots[folder.id].map { (folder.id, $0) }
+        }
+        // Each source is independent: a disconnected provider never erases its last good index.
+        var found: [Track] = []
+        var failures = externalFolders.filter { activeRoots[$0.id] == nil }.map(\.name)
+        for (id, folderURL) in roots {
+            let old = previous[id] ?? []
+            let oldByID = Dictionary(old.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            if let scanned = await LibraryScanner.scan(folderID: id, root: folderURL, existing: old) {
+                for track in scanned {
+                    if let prior = oldByID[track.id],
+                       prior.fileModified != track.fileModified || prior.fileSize != track.fileSize {
+                        ArtworkLoader.shared.invalidate(trackID: track.id)
+                        artworkRevisions[track.id, default: 0] += 1
+                    }
+                }
+                found.append(contentsOf: scanned)
+            } else {
+                found.append(contentsOf: old)
+                failures.append(id == Self.localID ? "Opal" : folderURL.lastPathComponent)
+            }
+        }
+        for folder in externalFolders where activeRoots[folder.id] == nil {
+            found.append(contentsOf: previous[folder.id] ?? [])
+        }
+        guard generation == sourcesGeneration else { scanAgain = true; return }
+        if folderConfigurationReadable {
+            scanWarning = failures.isEmpty ? nil : "Не удалось обновить: " + failures.joined(separator: ", ")
+        }
         // Сортировка не на главном потоке.
         let all = await Task.detached(priority: .userInitiated) {
             found.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         }.value
+        guard generation == sourcesGeneration else { scanAgain = true; return }
         if all != tracks {
             tracks = all
             saveTracks()
@@ -353,8 +575,6 @@ final class LibraryStore: ObservableObject {
                 LibraryStore.computeGroups(snapshot)
             }.value
             guard gen == self.groupGeneration else { return }
-            self.byID = g.byID
-            self.trackIDs = Set(g.byID.keys)
             self.albums = g.albums
             self.artists = g.artists
         }
@@ -402,6 +622,7 @@ final class LibraryStore: ObservableObject {
     }
 
     private func saveTracks() {
+        guard folderConfigurationReadable else { return }
         if let data = try? JSONEncoder().encode(tracks) { try? data.write(to: tracksFile, options: .atomic) }
     }
 }
