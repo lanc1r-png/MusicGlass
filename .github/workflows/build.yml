@@ -25,6 +25,8 @@ jobs:
           "${RUNNER_TEMP}/organization-tests"
           swiftc MusicGlass/RadioReliability.swift Tests/RadioReliabilityTests.swift -o "${RUNNER_TEMP}/radio-tests"
           "${RUNNER_TEMP}/radio-tests"
+          swiftc MusicGlass/ScrubGeometry.swift Tests/PlayerUsabilityTests.swift -o "${RUNNER_TEMP}/player-usability-tests"
+          "${RUNNER_TEMP}/player-usability-tests"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project

@@ -49,8 +49,12 @@ struct GlassHeartButton: View {
                 .foregroundStyle(isOn ? Color.pink : Color.primary)
                 .frame(width: 40, height: 40)
                 .glassEffect(.regular.interactive(), in: .circle)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(isOn ? "Убрать из избранного" : "Добавить в избранное")
+        .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }
 

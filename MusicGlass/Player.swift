@@ -428,6 +428,17 @@ final class PlayerStore: ObservableObject {
         }
     }
 
+    /// A UI drag owns this specific item (not merely the displayed title).
+    var seekInteractionID: String? {
+        guard !isLive, let track = currentTrack else { return nil }
+        if usesAppleMusic {
+            guard !preparingMusic, let systemPlayer, let item = systemPlayer.nowPlayingItem else { return nil }
+            return "apple|\(musicRequestID)|\(item.persistentID)|\(systemPlayer.indexOfNowPlayingItem)|\(track.id)"
+        }
+        guard let item = player.currentItem, item.status != .failed else { return nil }
+        return "local|\(ObjectIdentifier(item))|\(currentIndex ?? -1)|\(track.id)"
+    }
+
     func seek(to seconds: Double) {
         listening.pause()
         guard seconds.isFinite, !isLive else { return }
