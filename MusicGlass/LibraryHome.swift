@@ -654,6 +654,7 @@ struct ProfileView: View {
     @State private var reconnectingFolder: ExternalMusicFolder?
     @State private var folderMessage: String?
     @AppStorage(PlaybackSettings.crossfadeKey) private var crossfade: Double = 0
+    @AppStorage(PlaybackSettings.replayGainKey) private var replayGain = false
 
     private var filesAppURL: URL? {
         let path = library.musicFolderURL.path
@@ -787,12 +788,18 @@ struct ProfileView: View {
                             Slider(value: $crossfade, in: 1...12, step: 1)
                         }
                     }
+                    Toggle(isOn: $replayGain) {
+                        Label("ReplayGain", systemImage: "waveform.path")
+                    }
+                    Text("Для локальных MP3 и FLAC с поддерживаемыми тегами. Приглушает громкие песни без усиления и изменения файлов; применяется со следующего трека.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 } header: {
                     Text("Воспроизведение")
                 } footer: {
                     Text(crossfade > 0
                          ? "Конец трека плавно затихает, а следующий так же плавно нарастает."
-                         : "Треки идут друг за другом без паузы: следующий загружается заранее.")
+                         : "Следующий трек предварительно загружается и начинается после окончания текущего. Перекрытия нет; точная бесшовность зависит от формата и готовности декодера.")
                 }
 
                 Section("Медиатека") {

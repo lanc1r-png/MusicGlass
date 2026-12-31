@@ -25,6 +25,8 @@ struct MusicGlassApp: App {
                     if phase == .active {
                         player.syncAppleMusic()
                         Task { await library.rescan() }
+                    } else {
+                        player.persistQueue()
                     }
                 }
         }
