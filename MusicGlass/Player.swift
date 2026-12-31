@@ -43,6 +43,9 @@ struct PlaybackErrorAlert: ViewModifier {
                         get: { player.playbackError != nil },
                         set: { if !$0 { player.playbackError = nil } }
                       )) {
+            if player.isLive {
+                Button("Повторить") { player.resume() }
+            }
             Button("OK", role: .cancel) {}
         } message: {
             Text(player.playbackError ?? "")
@@ -136,7 +139,7 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var currentIndex: Int? { didSet { syncStatus() } }
     @Published private(set) var isPlaying = false { didSet { syncStatus() } }
     /// Real decoder output, distinct from a request waiting for buffering.
-    @Published private(set) var isActuallyPlaying = false
+    @Published private(set) var isActuallyPlaying = false { didSet { if isLive { syncStatus() } } }
     @Published private(set) var artwork: UIImage? {
         // Картинка для экрана блокировки создаётся один раз на обложку, а не при каждой паузе.
         didSet { lockScreenArtwork = artwork.map { Self.makeArtwork($0) } }
@@ -200,7 +203,10 @@ final class PlayerStore: ObservableObject {
     private var failObserver: NSObjectProtocol?
     private var stallObserver: NSObjectProtocol?
     private var stallTask: Task<Void, Never>?
-    private var retriedTrackID: String?
+    private var radioRetryBudget = RadioRetryBudget()
+    private var radioRetryTask: Task<Void, Never>?
+    private var radioRetryGeneration = UUID()
+    private var recordedRadioID: String?
     private var sessionActive = false
     private var metadataReader: LiveMetadataReader?
     private var metadataOutput: AVPlayerItemMetadataOutput?
@@ -286,7 +292,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func syncStatus() {
-        PlaybackStatus.shared.update(id: currentTrack?.id, playing: isPlaying)
+        PlaybackStatus.shared.update(id: currentTrack?.id, playing: isLive ? isActuallyPlaying : isPlaying)
     }
 
     // MARK: Управление
@@ -359,6 +365,7 @@ final class PlayerStore: ObservableObject {
             return
         }
         intent.pause()
+        cancelRadioRetry()
         cancelStallTimer()
         stopFade()
         player.pause()
@@ -681,7 +688,8 @@ final class PlayerStore: ObservableObject {
 
     private func source(for track: Track) -> (url: URL, localURL: URL?)? {
         if RadioID.isRadio(track) {
-            guard let s = RadioCatalog.shared.info(for: track), let u = URL(string: s.streamURL) else { return nil }
+            _ = RadioLibrary.shared  // register saved stations before resolving a restored queue
+            guard let s = RadioCatalog.shared.info(for: track), let u = RadioRules.streamURL(s.streamURL) else { return nil }
             return (u, nil)
         }
         guard let u = library?.url(for: track) else { return nil }
@@ -701,6 +709,7 @@ final class PlayerStore: ObservableObject {
         ListeningStatsStore.shared.flush()
         intent.pause()
         pendingSeek = nil
+        cancelRadioRetry()
         cancelStallTimer()
         artworkTask?.cancel()
         gainTask?.cancel()
@@ -723,7 +732,7 @@ final class PlayerStore: ObservableObject {
                              reportMissing: Bool = true) {
         guard !usesAppleMusic else { return }
         stopCurrentItem()
-        if !retrying { retriedTrackID = nil; listening.begin() }
+        if !retrying { radioRetryBudget.reset(); recordedRadioID = nil; listening.begin() }
         artwork = nil
         liveTitle = nil
         playbackError = nil
@@ -741,7 +750,13 @@ final class PlayerStore: ObservableObject {
         clock.currentTime = restoredPosition
         MPRemoteCommandCenter.shared().changePlaybackPositionCommand.isEnabled = !isRadio
         guard let src = source(for: track) else {
-            if reportMissing { playbackError = failMessage(for: track) }
+            if isRadio && autoplay {
+                intent.play()
+                isPlaying = true
+                recoverOrFail(message: failMessage(for: track))
+            } else if reportMissing {
+                playbackError = failMessage(for: track)
+            }
             updateNowPlaying()
             persistQueue()
             return
@@ -842,7 +857,7 @@ final class PlayerStore: ObservableObject {
                 guard status == .failed else { return }
                 Task { @MainActor in
                     guard let self, self.isCurrentAVItem(item) else { return }
-                    self.handleFailure(message: message)
+                    self.recoverOrFail(message: message)
                 }
             }
 
@@ -884,16 +899,49 @@ final class PlayerStore: ObservableObject {
         return !usesAppleMusic && player.currentItem === item
     }
 
-    /// Один раз пробуем переподключиться с того же места, иначе сообщаем об ошибке.
+    /// Retry a radio stream at most three times for one playback request.
+    /// The catalog lookup refreshes a stale URL by public UUID only, never by private URL.
     private func recoverOrFail(message: String) {
-        guard intent.requested, let t = currentTrack else { return }
-        if retriedTrackID == t.id || !RadioID.isRadio(t) {
-            // Локальный файл переподключать бессмысленно.
-            handleFailure(message: message)
+        guard intent.requested, let track = currentTrack else { return }
+        guard RadioID.isRadio(track) else { handleFailure(message: message); return }
+        guard radioRetryTask == nil else { return }
+        guard let delay = radioRetryBudget.nextDelay() else {
+            handleFailure(message: "Эфир недоступен после нескольких попыток. Нажмите «Повторить» или выберите другую станцию.")
             return
         }
-        retriedTrackID = t.id
-        loadCurrent(autoplay: true, retrying: true)
+        let generation = UUID()
+        radioRetryGeneration = generation
+        let trackID = track.id
+        cancelStallTimer()
+        liveTitle = nil
+        isActuallyPlaying = false
+        radioRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            guard let self, self.radioRequestIsCurrent(generation, trackID: trackID) else { return }
+            let uuid = String(trackID.dropFirst(RadioID.prefix.count))
+            // A broken/offline catalog must not prevent reuse of the last known stream.
+            if let updated = try? await RadioAPI.refresh(id: uuid) {
+                guard self.radioRequestIsCurrent(generation, trackID: trackID) else { return }
+                RadioCatalog.shared.register([updated], authoritative: true)
+                RadioLibrary.shared.refresh([updated])
+            }
+            guard self.radioRequestIsCurrent(generation, trackID: trackID) else { return }
+            self.radioRetryTask = nil
+            self.loadCurrent(autoplay: true, retrying: true)
+        }
+        player.pause()
+        updateNowPlaying()
+    }
+
+    private func radioRequestIsCurrent(_ generation: UUID, trackID: String) -> Bool {
+        !Task.isCancelled && !usesAppleMusic && intent.requested &&
+        radioRetryGeneration == generation && currentTrack?.id == trackID
+    }
+
+    private func cancelRadioRetry() {
+        radioRetryGeneration = UUID()
+        radioRetryTask?.cancel()
+        radioRetryTask = nil
     }
 
     /// Если данные не пришли за 15 секунд, переподключаемся или сообщаем об ошибке.
@@ -903,7 +951,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func watchStall(message: String) {
-        guard stallTask == nil else { return }
+        guard stallTask == nil, radioRetryTask == nil else { return }
         let item = player.currentItem
         stallTask = Task { @MainActor [weak self, weak item] in
             try? await Task.sleep(nanoseconds: 15_000_000_000)
@@ -1040,7 +1088,7 @@ final class PlayerStore: ObservableObject {
         gainTask?.cancel()
         standbyGainTask?.cancel()
         clearItemObservers()
-        retriedTrackID = nil
+        radioRetryBudget.reset(); recordedRadioID = nil
         let old = player
         let oldGain = gain
         player = standby
@@ -1139,14 +1187,20 @@ final class PlayerStore: ObservableObject {
                 MainActor.assumeIsolated {
                     guard let self, self.player === owner, self.isCurrentAVItem(item) else { return }
                     let status = self.player.timeControlStatus
-                    let actuallyPlaying = status == .playing && self.intent.requested
+                    let actuallyPlaying = status == .playing && self.intent.requested && self.radioRetryTask == nil
                     if self.isActuallyPlaying != actuallyPlaying { self.isActuallyPlaying = actuallyPlaying }
                     if status == .playing {
-                        guard self.intent.requested else {
+                        guard self.intent.requested, self.radioRetryTask == nil else {
                             self.player.pause()
                             return
                         }
                         self.isPlaying = true
+                        if actuallyPlaying, self.isLive, let track = self.currentTrack,
+                           self.recordedRadioID != track.id,
+                           let station = RadioCatalog.shared.info(for: track) {
+                            self.recordedRadioID = track.id
+                            RadioLibrary.shared.record(station)
+                        }
                         if self.pendingSeek == nil { self.cancelStallTimer() }
                         let t = self.player.currentTime().seconds
                         if self.pendingSeek == nil, t.isFinite { self.clock.currentTime = max(0, t) }
@@ -1166,13 +1220,15 @@ final class PlayerStore: ObservableObject {
     // MARK: Внутреннее
 
     private func setLiveTitle(_ title: String) {
-        liveTitle = title
+        guard isLive, radioRetryTask == nil else { return }
+        liveTitle = String(title.prefix(512))
         updateNowPlaying()
     }
 
     private func handleFailure(message: String) {
         intent.pause()
         pendingSeek = nil
+        cancelRadioRetry()
         cancelStallTimer()
         stopFade()
         cancelPrepared()
@@ -1188,7 +1244,7 @@ final class PlayerStore: ObservableObject {
     private func trackEnded() {
         guard intent.requested, pendingSeek == nil else { return }
         if isLive {
-            handleFailure(message: "Станция прервала трансляцию. Попробуйте ещё раз или выберите другую.")
+            recoverOrFail(message: "Станция прервала трансляцию. Попробуйте ещё раз или выберите другую.")
             return
         }
         if repeatMode == .one {
@@ -1293,6 +1349,7 @@ final class PlayerStore: ObservableObject {
                     self.listening.pause()
                     ListeningStatsStore.shared.flush()
                     self.intent.interruptionBegan()
+                    self.cancelRadioRetry()
                     self.cancelStallTimer()
                     self.stopFade()
                     self.player.pause()

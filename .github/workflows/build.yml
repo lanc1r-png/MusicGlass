@@ -23,6 +23,8 @@ jobs:
           "${RUNNER_TEMP}/id3-safety-tests"
           swiftc MusicGlass/MusicOrganization.swift Tests/OrganizationTests.swift -o "${RUNNER_TEMP}/organization-tests"
           "${RUNNER_TEMP}/organization-tests"
+          swiftc MusicGlass/RadioReliability.swift Tests/RadioReliabilityTests.swift -o "${RUNNER_TEMP}/radio-tests"
+          "${RUNNER_TEMP}/radio-tests"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
