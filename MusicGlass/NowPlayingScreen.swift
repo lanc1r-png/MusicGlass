@@ -38,8 +38,11 @@ struct NowPlayingScreen: View {
                 compactHeader
                     .padding(.top, 30)
                 Group {
-                    if panel == .lyrics {
+                    if panel == .lyrics && !player.usesAppleMusic {
                         LyricsPanel(clock: player.clock, fg: fg)
+                    } else if player.usesAppleMusic {
+                        ContentUnavailableView("Очередь Apple Music", systemImage: "music.note.list",
+                                               description: Text("Очередью управляет системный плеер iOS."))
                     } else {
                         QueuePanel(fg: fg)
                     }
@@ -68,6 +71,9 @@ struct NowPlayingScreen: View {
         .foregroundStyle(fg)
         .background { backdrop }
         .task(id: trackKey) { await updatePalette() }
+        .onChange(of: player.usesAppleMusic) { _, active in
+            if active && panel == .lyrics { panel = .none }
+        }
         .sheet(isPresented: $showEditor) {
             if let t = player.currentTrack {
                 TagEditorView(track: t)
@@ -147,9 +153,11 @@ struct NowPlayingScreen: View {
     /// Сердечко и «⋯» в одном стеклянном контейнере.
     private var glassButtons: some View {
         GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                favoriteButton
-                moreMenu
+            if !player.usesAppleMusic {
+                HStack(spacing: 10) {
+                    favoriteButton
+                    moreMenu
+                }
             }
         }
     }
@@ -177,8 +185,6 @@ struct NowPlayingScreen: View {
         if let t = player.currentTrack {
             if RadioID.isRadio(t) {
                 RadioFavoriteButton(track: t)
-            } else if OnlineID.isOnline(t) {
-                OnlineFavoriteButton(track: t)
             } else {
                 FavoriteButton(track: t)
             }
@@ -193,14 +199,6 @@ struct NowPlayingScreen: View {
                    let url = URL(string: s.homepage) {
                     Link(destination: url) {
                         Label("Сайт станции", systemImage: "safari")
-                    }
-                }
-            } else if let t = player.currentTrack, OnlineID.isOnline(t) {
-                if let info = OnlineCatalog.shared.info(for: t),
-                   !info.artistHandle.isEmpty,
-                   let url = URL(string: "https://audius.co/\(info.artistHandle)") {
-                    Link(destination: url) {
-                        Label("Открыть исполнителя на Audius", systemImage: "safari")
                     }
                 }
             } else {
@@ -232,7 +230,7 @@ struct NowPlayingScreen: View {
             Spacer()
             transportButton("backward.fill", size: 38) { player.previous() }
             Spacer()
-            transportButton(player.isPlaying ? "pause.fill" : "play.fill", size: 58) {
+            transportButton((player.isPlaying || player.isStartingAppleMusic) ? "pause.fill" : "play.fill", size: 58) {
                 player.togglePlayPause()
             }
             Spacer()
@@ -258,8 +256,10 @@ struct NowPlayingScreen: View {
         GlassEffectContainer(spacing: 24) {
             HStack {
                 Spacer()
-                toggleButton(panel == .lyrics ? "quote.bubble.fill" : "quote.bubble",
-                             id: "lyrics", on: panel == .lyrics) { setPanel(.lyrics) }
+                if !player.usesAppleMusic {
+                    toggleButton(panel == .lyrics ? "quote.bubble.fill" : "quote.bubble",
+                                 id: "lyrics", on: panel == .lyrics) { setPanel(.lyrics) }
+                }
                 Spacer()
                 AirPlayButton().frame(width: 44, height: 44)
                 Spacer()

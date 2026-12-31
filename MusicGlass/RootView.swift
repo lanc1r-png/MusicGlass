@@ -13,8 +13,8 @@ struct RootView: View {
             Tab("Медиатека", systemImage: "music.note.list") {
                 LibraryView()
             }
-            Tab("Онлайн", systemImage: "cloud") {
-                OnlineView()
+            Tab("Apple Music", systemImage: "music.note") {
+                AppleMusicView()
             }
             Tab("Радио", systemImage: "dot.radiowaves.left.and.right") {
                 RadioView()
@@ -91,7 +91,7 @@ struct ArtworkImage: View {
     }
 }
 
-/// Обложка трека: из тегов файла или (для онлайн-треков) из сети.
+/// Обложка трека из тегов файла.
 struct ArtworkView: View {
     @EnvironmentObject var library: LibraryStore
     let track: Track?
@@ -115,12 +115,6 @@ struct ArtworkView: View {
             .task(id: "\(track?.id ?? "")|\(track.map { library.artworkRevision(for: $0.id) } ?? 0)") {
                 guard let track else {
                     image = nil
-                    return
-                }
-                if OnlineID.isOnline(track) {
-                    if shownTrackID != track.id { image = nil }
-                    image = await OnlineArtwork.image(OnlineCatalog.shared.info(for: track)?.artworkMedium)
-                    shownTrackID = track.id
                     return
                 }
                 if let hit = ArtworkLoader.shared.cached(for: track, maxSize: maxPixels) {

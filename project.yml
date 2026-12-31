@@ -23,6 +23,7 @@ targets:
       path: MusicGlass/Info.plist
       properties:
         CFBundleDisplayName: Opal
+        NSAppleMusicUsageDescription: Opal показывает вашу медиатеку Apple Music и воспроизводит выбранные песни.
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false

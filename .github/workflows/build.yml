@@ -1,13 +1,22 @@
 name: Build IPA
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/opal-apple-music']
   workflow_dispatch:
 jobs:
   build:
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
+      - name: Check source and playback model
+        if: github.ref == 'refs/heads/codex/opal-apple-music'
+        run: |
+          git diff --check HEAD^ HEAD
+          if git grep -inE 'aud[i]us|Online(Track|Library|Catalog|Artwork|ID|View)' -- MusicGlass README.md project.yml; then
+            exit 1
+          fi
+          swiftc MusicGlass/PlaybackSource.swift Tests/PlaybackModelTests.swift -o "${RUNNER_TEMP}/playback-model-tests"
+          "${RUNNER_TEMP}/playback-model-tests"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
@@ -24,9 +33,14 @@ jobs:
             build
       - name: Package IPA
         run: |
+          test "$(plutil -extract CFBundleIdentifier raw build/Build/Products/Release-iphoneos/MusicGlass.app/Info.plist)" = "dev.musicglass.app"
+          plutil -extract NSAppleMusicUsageDescription raw build/Build/Products/Release-iphoneos/MusicGlass.app/Info.plist >/dev/null
+          test ! -d build/Build/Products/Release-iphoneos/MusicGlass.app/_CodeSignature
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/MusicGlass.app Payload/
           zip -r MusicGlass.ipa Payload
+          unzip -tq MusicGlass.ipa
+          shasum -a 256 MusicGlass.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: MusicGlass-ipa
